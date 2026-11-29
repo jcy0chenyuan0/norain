@@ -8,6 +8,7 @@
         block <status|off|on>                  阻断模式（off = 手动解除）
         once <monitor|select|route|rules-update|rules-rollback|scan> [参数]   一次性执行某个功能
         install | uninstall
+诊断类  check                                  逐步骤检查链路，指出第一个失败的步骤（只读）
 调试类  任何命令加 -t：执行后显示每个模块的运行情况和最近一次的返回结果
 
 所有指令返回明确的退出码（norain_core.errors）。
@@ -33,7 +34,8 @@ from norain_core.errors import (BIZ_BINARY_MISSING, BIZ_OK, BIZ_PROCESS_EXITED, 
 from norain_core.log import Logger, RotatingFile, new_op_id
 from norain_core.state import RUNNING, STOPPED, get_desired, op_lock, read_json, set_desired
 
-from . import block, boot, control, generate, install, maintain, model, monitor, repair, rules, runner
+from . import (block, boot, checkup, control, generate, install, maintain, model, monitor, repair, rules,
+               runner)
 from .model import load_config, warnings_of
 from .paths import Paths
 
@@ -420,6 +422,16 @@ def cmd_status(args, paths: Paths) -> int:
     return EXIT_OK
 
 
+def cmd_check(args, paths: Paths) -> int:
+    """逐步骤检查链路。只读；退出码只看有没有失败的步骤，不看警告。"""
+    res = checkup.run(paths, only=args.only)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(checkup.report_text(res))
+    return EXIT_OK if res["ok"] else EXIT_FAILURE
+
+
 def cmd_logs(args, paths: Paths) -> int:
     try:
         paths = paths.with_log_dir(load_config(paths.config).logging.directory)
@@ -690,6 +702,10 @@ def build_parser() -> argparse.ArgumentParser:
     bt = add(sub, "boot", cmd_boot, "启动模块的入口（开机自启动项调用）")
     bt.add_argument("--autostart", action="store_true", help="用户手动停止过时不启动")
     add(sub, "status", cmd_status, "查看状态")
+    ck = add(sub, "check", cmd_check, "逐步骤检查链路，指出第一个失败的步骤（只读）")
+    ck.add_argument("--only", nargs="+", metavar="STEP",
+                    help="只显示这些步骤（前置步骤仍会运行）："
+                         + "、".join(k for k, _, _ in checkup.STEPS))
     rn = add(sub, "run", cmd_run, "前台运行内控制模块")
     rn.add_argument("--autostart", action="store_true", help="期望状态不是 running 时直接退出")
     lg = add(sub, "logs", cmd_logs, "查看日志")

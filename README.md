@@ -15,8 +15,9 @@ pip install norain
 
 同一个包提供两个命令：`norain`（客户端）和 `norain-server`（服务端）。
 
-**当前版本为 0.2.4。** 必要档测试 167 项通过（3 项仅 POSIX 跳过，11 项 slow 用例需 `--full`）。
+**当前版本为 0.2.4。** 必要档测试 184 项通过（3 项仅 POSIX 跳过，11 项 slow 用例需 `--full`）。
 0.2.4 修的是「动不动掉代理」：新增 `[maintain] grace_seconds` 抖动窗口，见 [docs/pending.md](docs/pending.md)。
+另新增 `norain check`：逐步骤链路检测，指出第一个失败的步骤，见 [docs/check.md](docs/check.md)。
 
 已在真实环境验证过的部分包括生成配置通过 `sing-box 1.14.4 check`、本地端到端隧道、TUN 路由接管与还原、
 Windows 防火墙阻断与解除、nftables 阻断、系统代理写入与还原、服务端 install/reload/fix/update/uninstall、
@@ -39,6 +40,7 @@ norain module monitor restart           # 启动 / 结束 / 重启单个模块
 norain repair file|builtin|full|reload  # 四种修复
 norain block status|off                 # 阻断模式；off = 手动解除（未修复时需 --force）
 norain once monitor                     # 一次性执行某个模块的某个功能
+norain check                            # 逐步骤检查链路，指出第一个失败的步骤（--json 供脚本）
 norain status -t                        # -t：显示每个模块的运行情况和返回结果
 norain uninstall
 ```

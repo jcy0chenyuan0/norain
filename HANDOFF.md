@@ -21,6 +21,7 @@
 | `docs/reference/original-goals.md` | 最初目标（最高优先级） |
 | `docs/decisions/README.md` | 16 份决策记录的索引和状态 |
 | `docs/pending.md` | 每个功能的实现状态和验证状态 |
+| `docs/check.md` | `norain check` 的步骤定义、判定、退出码和输出示例 |
 | `examples/server.toml`、`examples/cfg.toml` | 配置示例（含全部字段） |
 | 各模块文件开头的文档字符串 | 该模块的设计、与最初目标的对应关系、哪些地方是推定的 |
 
@@ -57,6 +58,7 @@
 | 代理 | `proxy.py`、`generate.py` | 被监督的 sing-box；mixed / system-proxy / TUN |
 | 分流 | `generate.py`、`routing.py`、`rules.py` | 名单 + 规则集写进 sing-box；「试连 → 改判 → 加入名单」做成事后学习 |
 | 监控 | `monitor.py`、`probe.py` | 错误码 100/301/400/401/600/604/606，带防抖动 |
+| 诊断 | `checkup.py` | `norain check`：11 个有序步骤逐项检查，指出第一个失败的步骤，只读 |
 | 自维持 | `maintain.py` | 进程内的 Maintainer + 独立的看门狗进程互拉 |
 | 阻断 | `block.py` | Windows 防火墙规则 / nftables 独立表；弹窗；手动解除 |
 | 修复 | `repair.py` | file / builtin / full / reload 四级 |
