@@ -168,6 +168,9 @@ class Monitor(_Strict):
 class Maintain(_Strict):
     scan_interval_seconds: float = Field(5, ge=1, le=300)
     repair_attempts: int = Field(2, ge=1, le=10)   # 每个故障最多尝试几轮修复，之后进入阻断
+    # 报出故障后先给链路一个恢复窗口：期间只重测，不阻断也不修复。hysteria2 走 UDP，
+    # 十几秒的抖动很常见，直接升级成整机断网代价太大（2026-11-27 用户报告）。
+    grace_seconds: float = Field(60, ge=0, le=600)
     block_on_failure: bool = True
     watchdog: bool = True                          # 与看门狗进程互拉保活
 

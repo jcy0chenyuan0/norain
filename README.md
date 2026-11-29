@@ -15,7 +15,8 @@ pip install norain
 
 同一个包提供两个命令：`norain`（客户端）和 `norain-server`（服务端）。
 
-**当前版本为 0.2.3。** Windows 全量测试 176 项通过（3 项仅 POSIX 跳过）。
+**当前版本为 0.2.4。** 必要档测试 167 项通过（3 项仅 POSIX 跳过，11 项 slow 用例需 `--full`）。
+0.2.4 修的是「动不动掉代理」：新增 `[maintain] grace_seconds` 抖动窗口，见 [docs/pending.md](docs/pending.md)。
 
 已在真实环境验证过的部分包括生成配置通过 `sing-box 1.14.4 check`、本地端到端隧道、TUN 路由接管与还原、
 Windows 防火墙阻断与解除、nftables 阻断、系统代理写入与还原、服务端 install/reload/fix/update/uninstall、

@@ -27,6 +27,8 @@ domestic_targets = ["https://www.baidu.com"]
 foreign_targets = ["https://example.org"]
 [routing]
 isolation_allowlist = ["10.9.9.9/32", "blue.example.test"]
+[maintain]
+grace_seconds = 0            # 抖动窗口单独测（test_grace_*），其余流程用例不等
 """
 
 
@@ -403,6 +405,7 @@ class FakeCtl:
 
         self.proxy = Proxy()
         self.modules = {}
+        self.monitor = _Mon()
 
     # --- Maintainer 依赖 ---
     @property
@@ -436,6 +439,17 @@ class FakeCtl:
 
     def request_shutdown(self, *, blocked=False, code=0):
         self.shutdown = {"blocked": blocked, "code": code}
+
+
+class _Mon:
+    """监控模块替身：只有抖动窗口恢复后要调的 resume。"""
+
+    def __init__(self):
+        self.resets = 0
+
+    def resume(self, *, reset=True):
+        if reset:
+            self.resets += 1
 
 
 @pytest.fixture
@@ -541,6 +555,42 @@ def test_escalate_aborts_when_user_stops_before_repair(maint):
     assert outcome == "aborted"
     assert ctl.repairs == 0
     assert block.is_active(paths) is True   # 阻断保留，不能悄悄放开
+
+
+def test_grace_skips_block_and_repair_when_link_recovers(maint, monkeypatch):
+    """抖动窗口内链路自己好了：既不阻断也不修复，只把去抖动计数清掉。
+
+    这是 2026-11-27「动不动掉代理」的直接对策：UDP 抖动十几秒不该升级成整机断网。
+    """
+    m, ctl, paths, cfg, be, log = maint
+    cfg.maintain.grace_seconds = 0.2
+    monkeypatch.setattr(maintain, "GRACE_POLL", 0.01)
+    ctl._verify_codes = [600, 0]           # 第一次重测仍失败，第二次恢复
+    outcome = m.escalate(600, "链路失效")
+
+    assert outcome == "recovered"
+    assert log.has("maintain.grace_started")
+    assert log.has("maintain.grace_recovered")
+    assert not log.has("block.engaged")    # 没有断网
+    assert ctl.repairs == 0                # 没有重启代理
+    assert ctl.entered == []               # 没有进修复阶段
+    assert ctl.monitor.resets == 1         # 清掉了 600 的去抖动计数
+    assert block.state(paths) is None
+
+
+def test_grace_expires_then_blocks_and_repairs(maint, monkeypatch):
+    """窗口耗尽仍未恢复：照原流程阻断 + 修复。窗口只给一次，不会无限等待。"""
+    m, ctl, paths, cfg, be, log = maint
+    cfg.maintain.grace_seconds = 0.05
+    monkeypatch.setattr(maintain, "GRACE_POLL", 0.01)
+    ctl._verify_codes = [600] * 20
+    outcome = m.escalate(600, "链路失效")
+
+    assert outcome == "blocked"
+    assert log.has("maintain.grace_started")
+    assert log.has("block.engaged")
+    assert block.is_active(paths) is True
+    assert ctl.repairs >= 1                # 窗口之后仍然按原流程修
 
 
 def test_tighten_skip_still_releases(env):

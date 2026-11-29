@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 PROXY_DOWN = 140           # 代理进程无法维持（沿用服务端「sing-box 进程退出」的业务码）
 WATCHED = ("routing", "proxy", "monitor")
 PULL_WINDOW, PULL_LIMIT = 600, 5
+GRACE_POLL = 10.0          # 抖动窗口里两次重测之间的间隔
 
 
 class Maintainer:
@@ -64,6 +65,7 @@ class Maintainer:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._pending: tuple[int, str] | None = None
+        self._grace_started: float | None = None
         self._reported_100 = False
         self.pulls = 0
         self.last_result: dict | None = None
@@ -105,6 +107,7 @@ class Maintainer:
         code, reason = pending if pending else (ctl.monitor_code(), "")
         if code == OK:
             self._reported_100 = False
+            self._grace_started = None      # 恢复正常：下一次故障重新给抖动窗口
             return
         if code == 100:
             if not self._reported_100:
@@ -133,8 +136,38 @@ class Maintainer:
             done.append("清除自动学到的名单")
         return done
 
+    # ---- 抖动窗口 ----
+
+    def _grace(self, code: int) -> bool:
+        """故障报出后先等链路自己恢复，期间不阻断也不修复。返回是否已自行恢复。
+
+        hysteria2 走 UDP，十几秒的 QoS 抖动很常见。原来的流程是一轮 600 就立刻阻断 +
+        修复，修复只跑一轮，失败就整机断网等人工重启（2026-11-27 用户报告「动不动掉代理」）。
+        这里给它 cfg.maintain.grace_seconds 秒，用短间隔重测，通了就当没发生。
+
+        窗口只给一次：窗口耗尽后同一次故障不再重复等待，否则会变成「一直等、永不阻断」。
+        链路恢复后由 tick 的 code == OK 分支把窗口清空，下一次故障重新计时。
+        """
+        grace = float(self.ctl.cfg.maintain.grace_seconds)
+        if grace <= 0 or code == 301:
+            return False   # 301 = 大部分目标不可达且查不到出口，最初目标要求直接阻断
+        now = time.monotonic()
+        if self._grace_started is None:
+            self._grace_started = now
+            self.log.warn("maintain.grace_started", code=code, seconds=grace,
+                          note="暂时不阻断也不修复，先观察链路能否自行恢复")
+        deadline = self._grace_started + grace
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or self.ctl.stop_requested:
+                return False
+            if self._stop.wait(min(GRACE_POLL, left)):
+                return False
+            if self.ctl.verify(1) == OK:
+                return True
+
     def escalate(self, code: int, reason: str) -> str:
-        """处理一个故障：先阻断 → 修复 → 验证 → 修好就解除，修不好就保持阻断。
+        """处理一个故障：先抖动窗口 → 阻断 → 修复 → 验证 → 修好就解除，修不好就保持阻断。
 
         返回 recovered / aborted / blocked / failed。
         阻断先行的原因：修复要花几秒到几十秒，这段时间流量会回落直连、暴露真实 IP。
@@ -144,6 +177,16 @@ class Maintainer:
         result = {"code": code, "reason": reason, "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                   "attempts": [], "outcome": ""}
         self.log.error("maintain.fault", code=code, meaning=MEANING.get(code, "代理进程无法维持"), reason=reason)
+        if self._grace(code):
+            # 链路自行恢复了：把去抖动计数清掉，免得下一轮扫描又拿同一个 600 升级
+            ctl.monitor.resume(reset=True)
+            self._grace_started = None
+            self._pending = None
+            result["outcome"] = "recovered_in_grace"
+            self.last_result = result
+            self.log.warn("maintain.grace_recovered", code=code,
+                          note="链路在抖动窗口内自行恢复，没有阻断也没有修复")
+            return "recovered"
         ctl.enter_repair(code)
         outcome = "failed"
         try:

@@ -120,6 +120,7 @@ foreign_targets = ["https://www.google.com/generate_204", "https://www.youtube.c
 [maintain]
 scan_interval_seconds = 5
 repair_attempts = 2           # 每个故障最多修复几轮，仍然不行就进入阻断模式
+grace_seconds = 60            # 报出故障后先等这么久，只重测、不阻断也不修复；0 = 不等（2026-11-27 掉线缺陷）
 block_on_failure = true       # 修复失败时自动切断网络（只保留蓝名单），防止直连暴露真实 IP
 watchdog = true               # 与看门狗进程互拉保活
 
