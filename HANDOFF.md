@@ -135,6 +135,18 @@ python3 -m pytest -q
 - 规则集更新 / 回滚后 GeoIP 判断的缓存不失效；`index.json` 损坏时 `rules.due` 抛 TypeError；
   分流学习的冷却表无限增长；`logs -n 0` 打印整个日志。
 
+## 2026-12-02 修复：文件修复不再跨安装覆盖
+
+`repair_files` 以前只按安装包副本里的哈希清单回写文件，不确认「清单记录的程序目录」是否就是
+「现在运行的程序目录」。安装方式从 `pip install` 换成 `pip install -e .` 之后，一次故障触发的
+文件修复把旧文件写回 site-packages，遮住可编辑安装：命令行退回 0.2.3，0.2.4 新字段
+`[maintain] grace_seconds` 被当成未知字段拒绝，`norain` 不可用。
+
+现在 `repair.restore_blocker(manifest)` 在扫描 / 覆盖前先判断：当前是可编辑安装，或记录的
+`package_root` 与当前不同，就跳过文件修复，并在 `scan()["skipped"]`、`norain repair file` 和
+自维持日志里说明原因；`repair_reload` 同样拒绝。可编辑安装上的文件修复是有意的 no-op。
+回归测试 `tests/test_repair_snapshot_guard.py`。
+
 ## 已知问题和注意事项
 
 - **动不动就掉代理，重启一下才好**（2026-11-27 用户报告）。已用本机日志核实：10 天 35 次故障升级

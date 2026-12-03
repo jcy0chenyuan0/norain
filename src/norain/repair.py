@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -47,6 +48,50 @@ class Report:
 def package_root() -> Path:
     """程序文件所在的目录（site-packages 或源码的 src/）。"""
     return Path(__file__).resolve().parent.parent
+
+
+def _editable_install() -> bool:
+    """当前是否以可编辑（开发）方式安装：程序目录就是源码树。"""
+    try:
+        from importlib import metadata
+        raw = metadata.distribution("norain").read_text("direct_url.json")
+    except Exception:  # noqa: BLE001 - 没装成发行包、没有该文件，都按「不是可编辑」处理
+        return False
+    if not raw:
+        return False
+    try:
+        return bool(json.loads(raw).get("dir_info", {}).get("editable"))
+    except (ValueError, AttributeError):
+        return False
+
+
+def restore_blocker(manifest: dict) -> str | None:
+    """安装包副本还能不能用来覆盖当前程序文件；不能时返回原因。
+
+    能覆盖的前提是「安装包副本记录的程序目录」就是「现在运行的程序目录」，并且不是
+    可编辑安装（源码树里的文件属于开发者，不属于安装包）。
+
+    2026-12-02 事故就是这一条被破坏：安装包副本是 11-28 非可编辑安装时存的
+    （package_root 指向 site-packages），之后改成 `pip install -e .`，程序实际跑在
+    源码树里。一次网络故障触发文件修复，把这批旧文件写回 site-packages，把可编辑
+    安装遮住 —— 命令行退回 0.2.3，新配置字段 `[maintain] grace_seconds` 当场报
+    「未知字段」。
+    """
+    recorded = str(manifest.get("package_root") or "")
+    current = package_root()
+    if _editable_install():
+        return (f"当前是可编辑（开发）安装，程序文件就在源码树 {current}，"
+                "跳过文件修复，避免用安装包副本覆盖源码或遮住可编辑安装")
+    if not recorded:
+        return "安装包副本里没有记录程序目录，无法判断该往哪里恢复，跳过文件修复"
+    try:
+        same = Path(recorded).resolve() == current.resolve()
+    except OSError:
+        same = False
+    if not same:
+        return (f"安装包副本记录的程序目录是 {recorded}，当前运行的却是 {current}"
+                "（换过安装方式或位置），跳过文件修复，避免把旧文件写进另一个安装")
+    return None
 
 
 def _sha(path: Path) -> str:
@@ -92,6 +137,15 @@ def scan(paths: Paths) -> dict:
     manifest = read_json(paths.manifest)
     if not manifest:
         return {"manifest": False, "missing": [], "damaged": [], "singbox": "unknown"}
+    sb = manifest.get("singbox")
+    sb_state = "ok"
+    if sb:
+        p = Path(sb["path"])
+        sb_state = "missing" if not p.is_file() else ("ok" if _sha(p) == sb["sha256"] else "damaged")
+    blocked = restore_blocker(manifest)
+    if blocked:
+        return {"manifest": True, "missing": [], "damaged": [], "singbox": sb_state,
+                "package_root": str(manifest.get("package_root") or ""), "skipped": blocked}
     root = Path(manifest["package_root"])
     missing, damaged = [], []
     for rel, digest in manifest["files"].items():
@@ -100,11 +154,6 @@ def scan(paths: Paths) -> dict:
             missing.append(rel)
         elif _sha(f) != digest:
             damaged.append(rel)
-    sb = manifest.get("singbox")
-    sb_state = "ok"
-    if sb:
-        p = Path(sb["path"])
-        sb_state = "missing" if not p.is_file() else ("ok" if _sha(p) == sb["sha256"] else "damaged")
     return {"manifest": True, "missing": missing, "damaged": damaged, "singbox": sb_state}
 
 
@@ -115,7 +164,10 @@ def repair_files(paths: Paths, log: Logger | None = None) -> Report:
         rep.problems.append("没有哈希清单（不是通过 norain install 安装的），无法判断文件是否损坏")
         return rep
     found = scan(paths)
-    bad = found["missing"] + found["damaged"]
+    blocked = found.get("skipped")
+    bad = [] if blocked else found["missing"] + found["damaged"]
+    if blocked:
+        rep.problems.append(str(blocked))
     if bad:
         if not paths.package_zip.is_file() or _sha(paths.package_zip) != manifest.get("zip_sha256"):
             rep.problems.append(f"{len(bad)} 个程序文件损坏或缺失，但安装包副本也已损坏，需要重新安装（pip）")
@@ -141,7 +193,7 @@ def repair_files(paths: Paths, log: Logger | None = None) -> Report:
             write_json(paths.manifest, manifest)
         except NorainError as e:
             rep.problems.append(f"sing-box 无法恢复：{e.message}")
-    if not bad and found["singbox"] == "ok":
+    if not bad and not blocked and found["singbox"] == "ok":
         rep.actions.append(f"扫描了 {len(manifest['files'])} 个文件，没有发现损坏或缺失")
     if log:
         log.info("repair.file", **rep.as_dict())
@@ -229,6 +281,10 @@ def repair_reload(paths: Paths, *, start: bool = True) -> Report:
     if _sha(paths.package_zip) != manifest.get("zip_sha256"):
         raise NorainError("安装包副本已损坏，无法重载修复", exit_code=EXIT_CONFLICT, module="repair",
                           hint="重新安装 Norain（pip），然后运行 norain install")
+    blocked = restore_blocker(manifest)
+    if blocked:
+        raise NorainError("安装包副本与当前安装对不上，拒绝重载修复", exit_code=EXIT_CONFLICT,
+                          module="repair", hint=blocked + "；重新安装 Norain（pip）后再运行 norain install")
     keep = Path(tempfile.mkdtemp(prefix="norain-reload-"))
     try:
         # 卸载会删除整个状态目录，先把重装需要的东西挪到临时目录

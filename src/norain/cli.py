@@ -578,6 +578,7 @@ def cmd_once(args, paths: Paths) -> int:
         res = repair.scan(paths)
         _out(args, res, f"缺失 {len(res['missing'])} 个，损坏 {len(res['damaged'])} 个，sing-box：{res['singbox']}"
              + "".join(f"\n  缺失 {f}" for f in res["missing"]) + "".join(f"\n  损坏 {f}" for f in res["damaged"])
+             + (f"\n不检查程序文件：{res['skipped']}" if res.get("skipped") else "")
              + ("" if res["manifest"] else "\n没有哈希清单（不是通过 norain install 安装的）"))
         return EXIT_OK
     if what == "rules-update":
