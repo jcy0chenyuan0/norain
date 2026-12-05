@@ -2,6 +2,10 @@
 
 配置类  config validate|show|edit|path|set|protocol|mode|server|dns
         list <white|black|blue|monitor|monitor-cn> [show|add|remove] [条目…]
+连接    connect <服务器> --key <密钥>            填服务器和密钥，生成配置并启动
+        server [--host 主机] <norain-server 指令…>  在服务端执行，结果传回客户端
+                                                 （server clash 取回服务端的 Clash 配置，
+                                                  --save 存文件 / --import 写进本机配置）
 控制类  start | stop | restart | boot | status | logs
         module <模块> <start|stop|restart|status>
         repair <file|builtin|full|reload>     四种修复
@@ -34,8 +38,8 @@ from norain_core.errors import (BIZ_BINARY_MISSING, BIZ_OK, BIZ_PROCESS_EXITED, 
 from norain_core.log import Logger, RotatingFile, new_op_id
 from norain_core.state import RUNNING, STOPPED, get_desired, op_lock, read_json, set_desired
 
-from . import (block, boot, checkup, control, generate, install, maintain, model, monitor, repair, rules,
-               runner)
+from . import (block, boot, checkup, control, generate, install, maintain, model, monitor, remote, repair,
+               rules, runner, subimport)
 from .model import load_config, warnings_of
 from .paths import Paths
 
@@ -239,6 +243,172 @@ def cmd_list(args, paths: Paths) -> int:
         new = [e for e in current if e not in args.entries]
     return _mutate(args, paths, {key: new},
                    f"{label}：{'已加入' if args.action == 'add' else '已移除'} {'、'.join(args.entries)}")
+
+
+# ---- 连接 / 远端 ---------------------------------------------------------------
+
+def _import_changes(node: dict) -> dict:
+    """把订阅里的一条节点翻译成 cfg.toml 的改动。密码和 credential_ref 只能留一个。"""
+    changes = {
+        "proxy.server": node["server"],
+        "proxy.protocol": node["type"],
+        f"proxy.{node['type']}.port": node["port"],
+        "proxy.tls.server_name": node["sni"],
+        "proxy.tls.insecure": node["insecure"],
+        "proxy.tls.certificate_path": "",
+    }
+    changes["proxy.password"] = node["password"]
+    changes["proxy.credential_ref"] = ""
+    return changes
+
+
+def _save_changes(paths: Paths, changes: dict) -> tuple[model.ClientConfig, Path | None]:
+    doc = model.read_raw(paths.config)
+    for key, value in changes.items():
+        tomlio.set_path(doc, key, value)
+    cfg, saved, _ = _save_config(paths, doc)
+    return cfg, saved
+
+
+def cmd_connect(args, paths: Paths) -> int:
+    """一行连上：填好服务器和密钥，生成配置并启动（已在运行就重启）。"""
+    key = (args.key or "").strip()
+    if not key:
+        raise NorainError("缺少密钥", exit_code=EXIT_USAGE, module="connect",
+                          hint="--key <密码>，或 --key file:<路径> 指向服务端的密码文件")
+    if not args.server.strip():
+        raise NorainError("服务器地址是空的", exit_code=EXIT_USAGE, module="connect")
+    changes = {
+        "proxy.server": args.server.strip(),
+        "proxy.protocol": args.protocol,
+        "proxy.hysteria2.port": args.hy2_port,
+        "proxy.trojan.port": args.trojan_port,
+        "proxy.tls.server_name": args.server_name or "",
+        "proxy.tls.insecure": bool(args.insecure),
+        "proxy.tls.certificate_path": "",
+    }
+    if key.startswith(("file:", "env:")):
+        changes["proxy.credential_ref"] = key      # 不在配置里留明文
+        changes["proxy.password"] = ""
+    else:
+        changes["proxy.password"] = key
+        changes["proxy.credential_ref"] = ""
+    cfg, saved = _save_changes(paths, changes)
+    head = (f"已连接 {cfg.proxy.server}（{cfg.proxy.protocol}，hysteria2 {args.hy2_port}/udp、"
+            f"trojan {args.trojan_port}/tcp）")
+    if args.no_start:
+        _out(args, {"connected": False, "server": cfg.proxy.server, "backup": str(saved) if saved else None},
+             head + "\n配置已写入，未启动（--no-start）：运行 norain start 让它生效")
+        return EXIT_OK
+    op_id = new_op_id()
+    was_running = _running(paths)
+    with op_lock(paths.lock, op="restart" if was_running else "start", op_id=op_id):
+        if was_running:
+            runner.backend(paths).stop(timeout=40)
+            maintain.kill_watchdog(paths)
+        prep = _start(paths, op_id)
+    _out(args, {"connected": True, "server": cfg.proxy.server, "op_id": op_id,
+                "restarted": was_running, "backup": str(saved) if saved else None,
+                "local_proxy": {"listen": prep.cfg.local.listen, "port": prep.cfg.local.port}},
+         head + ("\n代理原来在运行，已按新配置重启。" if was_running else "")
+         + "\n" + _local_proxy_hint(prep.cfg)
+         + "\n启动测试（监控）在后台进行，运行 norain status 查看结果。")
+    return EXIT_OK
+
+
+def _ssh_options(args) -> dict:
+    env = {}
+    for item in getattr(args, "remote_env", []) or []:
+        key, sep, value = item.partition("=")
+        if not sep or not key:
+            raise NorainError(f"--remote-env 要写成 K=V：{item}", exit_code=EXIT_USAGE, module="server")
+        env[key] = value
+    return {"user": args.ssh_user, "port": args.ssh_port, "key": args.ssh_key,
+            "binary": args.remote_bin, "env": env}
+
+
+def _server_host(args, paths: Paths) -> str:
+    if args.host:
+        return args.host.strip()
+    try:
+        cfg = load_config(paths.config)
+    except NorainError:
+        cfg = None
+    if cfg is not None and cfg.proxy.server.strip():
+        return cfg.proxy.server.strip()
+    raise NorainError("不知道连哪台服务器", exit_code=EXIT_USAGE, module="server",
+                      hint="加 --host <主机>，或先运行 norain connect <服务器> <密钥>")
+
+
+def _remote_or_raise(host: str, argv: list[str], args) -> str:
+    proc = remote.run(host, argv, **_ssh_options(args), timeout=args.timeout)
+    if proc.returncode == remote.SSH_FAILURE:
+        raise NorainError(f"连不上 {host}：{remote.failure_detail(proc)}",
+                          exit_code=EXIT_DEPENDENCY, module="server",
+                          hint="确认 ssh <主机> 能免密直连（BatchMode 下不会提示输入密码）")
+    if proc.returncode != 0:
+        raise NorainError(f"服务端执行失败（退出码 {proc.returncode}）：{remote.failure_detail(proc)}",
+                          exit_code=EXIT_FAILURE, module="server")
+    return proc.stdout
+
+
+def _server_clash(host: str, rest: list[str], args, paths: Paths) -> int:
+    """把服务端的 Clash 配置取回来：打印、保存、或直接写进客户端配置。"""
+    fmt, save, do_import = "mihomo", None, False
+    index = 0
+    while index < len(rest):
+        item = rest[index]
+        if item == "--legacy":
+            fmt = "clash"
+        elif item == "--save":
+            index += 1
+            if index >= len(rest):
+                raise NorainError("--save 后面要跟文件路径", exit_code=EXIT_USAGE, module="server")
+            save = rest[index]
+        elif item == "--import":
+            do_import = True
+        else:
+            raise NorainError(f"clash 不认识的参数：{item}", exit_code=EXIT_USAGE, module="server",
+                              hint="可用：--legacy（老 Clash，只含 trojan）、--save <文件>、--import")
+        index += 1
+    text = _remote_or_raise(host, ["export", "--format", fmt], args)
+    saved_path = None
+    notes: list[str] = []
+    if do_import:
+        node = subimport.pick(subimport.parse(text, source=f"{host}:export"), prefer="auto")
+        cfg, backup = _save_changes(paths, _import_changes(node))
+        notes.append(f"已写入客户端配置：{node['name']}（{node['type']} {node['server']}:{node['port']}）")
+        notes.append("运行 norain start 让它生效" + (f"；旧配置备份在 {backup}" if backup else ""))
+    if not save and not do_import:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return EXIT_OK
+    if save:
+        path = Path(save).expanduser()
+        atomic.write_private(path, text.encode("utf-8"))   # 内容含密码，固定 0600
+        saved_path = path
+        notes.append(f"已保存到 {path}（权限 0600，内容含明文密码）")
+    _out(args, {"format": fmt, "saved": str(saved_path) if saved_path else None,
+                "imported": do_import, "notes": notes}, "\n".join(notes))
+    return EXIT_OK
+
+
+def cmd_server(args, paths: Paths) -> int:
+    """在服务端执行 norain-server 指令，把输出和退出码传回客户端。"""
+    argv = [item for item in (args.remote or []) if item != "--"]
+    if not argv:
+        raise NorainError("缺少要执行的服务端指令", exit_code=EXIT_USAGE, module="server",
+                          hint="例如 norain server status、norain server config show、norain server clash")
+    host = _server_host(args, paths)
+    if argv[0] == "clash":
+        return _server_clash(host, argv[1:], args, paths)
+    proc = remote.run(host, argv, **_ssh_options(args), timeout=args.timeout)
+    sys.stdout.write(proc.stdout)
+    sys.stderr.write(proc.stderr)
+    if proc.returncode == remote.SSH_FAILURE:
+        raise NorainError(f"连不上 {host}：{remote.failure_detail(proc)}", exit_code=EXIT_DEPENDENCY,
+                          module="server",
+                          hint="确认 ssh <主机> 能免密直连（BatchMode 下不会提示输入密码）")
+    return proc.returncode
 
 
 # ---- 控制类：生命周期 ----------------------------------------------------------
@@ -697,6 +867,27 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("entries", nargs="*")
 
     # 控制类
+    cn = add(sub, "connect", cmd_connect, "一行连上：填服务器和密钥，生成配置并启动")
+    cn.add_argument("server", help="代理服务器地址（域名或 IP）")
+    cn.add_argument("--key", help="密码；也可以写 file:<路径> 或 env:<变量名>")
+    cn.add_argument("--protocol", choices=["auto", "hysteria2", "trojan"], default="auto")
+    cn.add_argument("--hy2-port", type=int, default=443, help="hysteria2 端口（UDP，默认 443）")
+    cn.add_argument("--trojan-port", type=int, default=443, help="trojan 端口（TCP，默认 443）")
+    cn.add_argument("--server-name", help="SNI；留空用服务器地址")
+    cn.add_argument("--insecure", action="store_true", help="跳过证书校验（服务端是自签证书时用）")
+    cn.add_argument("--no-start", action="store_true", help="只写配置，不启动")
+    sv = add(sub, "server", cmd_server, "在服务端执行 norain-server 指令，结果传回客户端")
+    sv.add_argument("--host", help="SSH 主机；默认用配置里的服务器地址")
+    sv.add_argument("--ssh-user", default=remote.DEFAULT_USER, help="SSH 用户（默认 root）")
+    sv.add_argument("--ssh-port", type=int, help="SSH 端口")
+    sv.add_argument("--ssh-key", help="SSH 私钥路径")
+    sv.add_argument("--remote-bin", default=remote.DEFAULT_BIN,
+                    help="服务端 norain-server 的路径/命令名（venv 安装时写全路径）")
+    sv.add_argument("--remote-env", action="append", default=[], metavar="K=V",
+                    help="给远端命令临时加环境变量，可重复；例如 NORAIN_SERVER_HOME=/opt/norain")
+    sv.add_argument("--timeout", type=float, default=remote.TIMEOUT, help="远端执行超时（秒）")
+    sv.add_argument("remote", nargs=argparse.REMAINDER,
+                    help="norain-server 的指令，例如 status / config show / clash")
     add(sub, "start", cmd_start, "启动代理（处于阻断模式时先自动解除）")
     add(sub, "stop", cmd_stop, "停止代理（之后不会被自动拉起）")
     add(sub, "restart", cmd_restart, "重启代理")

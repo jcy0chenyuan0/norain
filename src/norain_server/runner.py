@@ -6,13 +6,14 @@ from dataclasses import dataclass
 
 from norain_core import atomic, singbox
 from norain_core.errors import EXIT_CONFIG, NorainError
+from norain_core.log import Logger, RotatingFile
 from norain_core.migrate import migration_warnings
 from norain_core.secrets import Secret
 from norain_core.state import read_json
 from norain_core.supervisor import Listener, Spec, Supervisor, check_ports_free, record_error
 
 from . import cert as certmod
-from . import generate
+from . import generate, subscription
 from .model import ServerConfig, load_config
 from .paths import Paths
 
@@ -98,6 +99,8 @@ def firewall_ports(cfg: ServerConfig) -> list[tuple[str, int, str]]:
         out.append(("udp", cfg.protocols.hysteria2.port, "hysteria2"))
     if cfg.protocols.trojan.enabled:
         out.append(("tcp", cfg.protocols.trojan.port, "trojan"))
+    if cfg.subscription.enabled:
+        out.append(("tcp", cfg.subscription.port, "subscription"))
     if cfg.tls.mode == "acme" and ("tcp", 80) not in [(a, b) for a, b, _ in out]:
         out.append(("tcp", 80, "acme"))
     return out
@@ -146,13 +149,37 @@ def run_foreground(paths: Paths) -> int:
     except NorainError as e:
         record_error(paths.last_error, e.business_code, e.message)
         raise
-    return Supervisor(Spec(
-        binary=binary, config_json=p.current_json, config_version=version,
-        listeners=current_listeners, check_interval=cfg.service.check_interval_seconds,
-        restart_limit=cfg.service.restart_limit, backoff=cfg.service.restart_backoff_seconds,
-        log_file=p.log_file, log_max_bytes=cfg.logging.max_size_mb * 1024 * 1024,
-        log_keep=cfg.logging.retain_files, log_level=cfg.logging.level,
-        runner_file=p.runner, last_error_file=p.last_error, stop_file=p.stop_file,
-        reload_file=p.reload_file,
-        resolve_listeners=lambda: runtime_listeners(p),
-    )).run()
+    # 订阅服务和 sing-box 用同一份日志配置：彼此写同一个文件，RotatingFile 内部按路径共享锁
+    sink = RotatingFile(p.log_file, max_bytes=cfg.logging.max_size_mb * 1024 * 1024,
+                        keep=cfg.logging.retain_files)
+    subscription_server = None
+    if cfg.subscription.enabled:
+        subscription_server = subscription.Server(
+            p, cfg, logger=Logger("subscription", sink=sink, stderr=False,
+                                  level=cfg.logging.level))
+        try:
+            # 在拉起 sing-box 之前绑定：端口被占或证书有问题时，直接带着原因退出
+            subscription_server.start()
+        except NorainError as e:
+            record_error(paths.last_error, e.business_code, e.message)
+            raise
+    try:
+        def refresh_listeners() -> list[Listener]:
+            # reload 会走到这里：订阅服务跟着最新 server.toml 重建监听（参数没变则 no-op）
+            if subscription_server is not None:
+                subscription_server.reconfigure()
+            return runtime_listeners(p)
+
+        return Supervisor(Spec(
+            binary=binary, config_json=p.current_json, config_version=version,
+            listeners=current_listeners, check_interval=cfg.service.check_interval_seconds,
+            restart_limit=cfg.service.restart_limit, backoff=cfg.service.restart_backoff_seconds,
+            log_file=p.log_file, log_max_bytes=cfg.logging.max_size_mb * 1024 * 1024,
+            log_keep=cfg.logging.retain_files, log_level=cfg.logging.level,
+            runner_file=p.runner, last_error_file=p.last_error, stop_file=p.stop_file,
+            reload_file=p.reload_file,
+            resolve_listeners=refresh_listeners,
+        )).run()
+    finally:
+        if subscription_server is not None:
+            subscription_server.stop()

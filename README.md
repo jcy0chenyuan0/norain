@@ -15,9 +15,14 @@ pip install norain
 
 同一个包提供两个命令：`norain`（客户端）和 `norain-server`（服务端）。
 
-**当前版本为 0.2.4。** 必要档测试 184 项通过（3 项仅 POSIX 跳过，11 项 slow 用例需 `--full`）。
-0.2.4 修的是「动不动掉代理」：新增 `[maintain] grace_seconds` 抖动窗口，见 [docs/pending.md](docs/pending.md)。
-另新增 `norain check`：逐步骤链路检测，指出第一个失败的步骤，见 [docs/check.md](docs/check.md)。
+**当前版本为 0.2.5。** 必要档测试 236 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
+0.2.5 加的是 **Clash / mihomo 兼容**：服务端 `[subscription]` 段生成订阅（`norain-server sub`
+打印 URL、`norain-server export` 导出 mihomo / 老 Clash / 链接 / base64），客户端
+`norain connect <服务器> <密钥>` 一行连上、`norain server <指令>` 走 SSH 在服务端执行并把结果传回
+（`norain server clash --import` 直接把服务端的 Clash 配置写进本机）。设计见
+[docs/reference/clash-subscription-goals.md](docs/reference/clash-subscription-goals.md)。
+0.2.4 修的「动不动掉代理」抖动窗口（`[maintain] grace_seconds`）和 `norain check` 逐步骤链路检测
+（[docs/check.md](docs/check.md)）也在本版里。
 
 已在真实环境验证过的部分包括生成配置通过 `sing-box 1.14.4 check`、本地端到端隧道、TUN 路由接管与还原、
 Windows 防火墙阻断与解除、nftables 阻断、系统代理写入与还原、服务端 install/reload/fix/update/uninstall、
@@ -32,6 +37,7 @@ systemd 开机自启（真实重启）、真实 ACME 签发。**仍未验证**�
 
 ```bash
 norain install --server example.com     # 部署：sing-box、配置、norain 命令、环境变量、开机自启动
+norain connect example.com --key …      # 一行连上：填服务器和密钥，生成配置并启动
 norain start | stop | restart | status
 norain config protocol auto             # 自适应 / hysteria2 / trojan
 norain config mode safe                 # 安全模式：不开机自启动
@@ -43,6 +49,15 @@ norain once monitor                     # 一次性执行某个模块的某个�
 norain check                            # 逐步骤检查链路，指出第一个失败的步骤（--json 供脚本）
 norain status -t                        # -t：显示每个模块的运行情况和返回结果
 norain uninstall
+```
+
+`norain server` 把服务端指令放到服务器上执行、结果原样传回（走 SSH，复用你现有的密钥）：
+
+```bash
+norain server status                       # 相当于在服务器上跑 norain-server status
+norain server clash                        # 取回服务端那份 Clash 配置（mihomo）
+norain server clash --legacy --save sub.yaml   # 老 Clash 内核那份，存成 0600 文件
+norain server clash --import               # 直接写进本机配置，再 norain start 生效
 ```
 
 ## 服务端
@@ -64,14 +79,41 @@ norain-server start | stop | restart | reload | status
 norain-server config validate|show|edit
 norain-server cert check | cert self-signed --domain <域名>
 norain-server firewall open|close|status
+norain-server sub                                   # 订阅 URL（Clash / mihomo 导入）；--rotate 换 token
+norain-server export --format mihomo|clash|uri|base64 [-o 文件]   # 导出订阅内容，离线可用
 norain-server fix
 norain-server update | uninstall [--purge]
 ```
+
+## 用 Clash / mihomo 连服务端
+
+服务端生成的是标准的 Hysteria2 / Trojan，mihomo 系内核（Clash Verge Rev、FlClash、
+Clash.Meta、OpenClash 换 meta 内核）本来就能连；老 Clash 内核不认 hysteria2，只能连 trojan。
+打开订阅服务后把 `norain-server sub` 打印的 URL 粘进客户端即可（设计见
+[docs/decisions/0017](docs/decisions/0017-subscription.md)）：
+
+```toml
+[subscription]
+enabled = true
+port = 8443
+tls = true            # acme 模式的证书由 sing-box 管，要填 certificate / private_key，或设 false 用 HTTPS 反代
+# public_url = "https://sub.example.com"   # 反代后的对外前缀
+```
+
+- `/mihomo.yaml`：hy2 + trojan 两条节点，给 mihomo 系内核。
+- `/clash.yaml`：只含 trojan，给老 Clash 内核（没启用 trojan 时返回「没有可用节点」）。
+
+订阅内容按请求实时生成：改密码、改协议端口后客户端刷新订阅就生效；改 `listen` / `port` /
+`tls` 用 `norain-server reload`（会重建订阅监听，参数没变则不动）。证书内容换新才需要
+`norain-server restart`。URL 里的 token 就是访问凭据（存在状态目录，权限 0600），
+`norain-server sub --rotate` 换新的、旧 URL 立即失效。不想要订阅服务时用
+`norain-server export` 直接生成文件。
 
 ## 文档
 
 - 交接说明和未验证项目：[HANDOFF.md](HANDOFF.md)
 - 实现状态清单：[docs/pending.md](docs/pending.md)
+- 订阅（Clash / mihomo）目标文档：[docs/reference/clash-subscription-goals.md](docs/reference/clash-subscription-goals.md)
 - 决策记录：[docs/decisions/](docs/decisions/README.md)
 - 配置示例：[examples/server.toml](examples/server.toml)、[examples/cfg.toml](examples/cfg.toml)
 - sing-box 锁定版本：[third_party/singbox.lock.toml](third_party/singbox.lock.toml)（1.14.4）

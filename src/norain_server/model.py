@@ -62,6 +62,39 @@ class Protocols(_Strict):
     trojan: Trojan = Trojan()
 
 
+class Subscription(_Strict):
+    """Clash / mihomo 订阅服务（ADR 0017）。默认关闭：它会在服务器上多开一个监听端口。
+
+    URL 里的 token 存在状态目录，改密码不影响 URL；订阅内容按请求实时生成，
+    所以改密码、改协议端口后客户端刷新订阅就生效；改 listen/port/tls 由 reload 重建监听
+    （参数没变则 no-op），证书内容换新才需要 restart。
+    """
+    enabled: bool = False
+    listen: str = "::"
+    port: int = Field(8443, ge=1, le=65535)
+    tls: bool = True
+    certificate: str = ""      # 留空时用 [tls] 的证书；acme 模式必须显式填
+    private_key: str = ""
+    public_url: str = ""       # 反代后的对外前缀，例如 https://sub.example.com
+
+    @field_validator("listen")
+    @classmethod
+    def _listen_is_ip(cls, v: str) -> str:
+        try:
+            ipaddress.ip_address(v)
+        except ValueError:
+            raise ValueError("必须是 IP 地址，例如 :: 或 0.0.0.0") from None
+        return v
+
+    @field_validator("public_url")
+    @classmethod
+    def _public_url_is_url(cls, v: str) -> str:
+        value = v.strip()
+        if value and not value.startswith(("http://", "https://")):
+            raise ValueError("必须以 http:// 或 https:// 开头")
+        return value
+
+
 class Auth(_Strict):
     credential_ref: str = ""
     password: str = ""
@@ -117,6 +150,7 @@ class ServerConfig(_Strict):
     protocols: Protocols = Protocols()
     auth: Auth = Auth()
     tls: Tls = Tls()
+    subscription: Subscription = Subscription()
     routing: Routing = Routing()
     service: Service = Service()
     logging: Logging = Logging()
@@ -231,6 +265,23 @@ def _cross_checks(cfg: ServerConfig) -> list[FieldError]:
         for name in ("certificate", "private_key"):
             if not getattr(cfg.tls, name):
                 errs.append(FieldError(f"tls.{name}", "manual 模式下必须填写路径"))
+    sub = cfg.subscription
+    if sub.enabled:
+        if p.trojan.enabled and sub.port == p.trojan.port:
+            errs.append(FieldError("subscription.port", "与 trojan 端口相同（同为 TCP）"))
+        if bool(sub.certificate) != bool(sub.private_key):
+            errs.append(FieldError("subscription.certificate",
+                                   "certificate 和 private_key 必须同时填写或同时留空"))
+        if cfg.tls.mode == "acme":
+            if sub.tls and not (sub.certificate and sub.private_key):
+                errs.append(FieldError(
+                    "subscription.tls",
+                    "acme 模式的证书由 sing-box 申请和续期，订阅服务不能直接使用；"
+                    "要给订阅上 HTTPS，请把 subscription.certificate / private_key 指向签发出来的文件，"
+                    "或设 tls = false 并在前面放 HTTPS 反向代理"))
+            if sub.port == 80:
+                errs.append(FieldError("subscription.port", "80 端口留给 ACME 的 HTTP-01 挑战"))
+
     warp = cfg.routing.warp
     if warp is not None:
         host, _, port = warp.address.rpartition(":")
@@ -275,6 +326,10 @@ def load_config(path: Path, env=None) -> ServerConfig:
     except ValidationError as e:
         raise config_error(errors + [_translate(x) for x in e.errors()]) from None
     attach_warnings(cfg, migration)
+    if cfg.subscription.enabled and (
+            not cfg.subscription.tls or cfg.subscription.public_url.startswith("http://")):
+        cfg._config_warnings.append(  # noqa: SLF001 与 migrate.attach_warnings 同一个字段
+            "订阅是明文 HTTP：URL 里的 token 就是访问密码，只在受信网络或 HTTPS 反向代理后使用")
     if not cfg.auth.password and not cfg.auth.credential_ref and not env.get("NORAIN_PASSWORD"):
         errors.append(FieldError("auth.credential_ref", "不能为空（使用 file:<路径>、env:<变量名> 或 NORAIN_PASSWORD）"))
     errors += _cross_checks(cfg)

@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -32,7 +33,7 @@ from norain_core.state import RUNNING, STOPPED, get_desired, op_lock, read_json,
 from norain_core.supervisor import check_ports_free
 
 from . import cert as certmod
-from . import deploy, firewall, generate, runner
+from . import deploy, firewall, generate, runner, subscription
 from .model import load_config
 from .paths import Paths
 from .service import pick_backend
@@ -158,6 +159,57 @@ def cmd_secret_generate(args, paths: Paths) -> int:
          f"已生成密码并写入 {path}（权限 0600）。\n"
          f"在 server.toml 中设置：[auth] credential_ref = \"{secret.source}\"\n"
          f"密码不会显示在这里；需要配置客户端时直接查看该文件。")
+    return EXIT_OK
+
+
+# ---- 订阅 --------------------------------------------------------------------
+
+def cmd_export(args, paths: Paths) -> int:
+    """把订阅内容导出到标准输出或文件。离线可用，不需要守护进程在跑。"""
+    cfg = load_config(paths.config)
+    secret = generate.resolve_secret(cfg)
+    text = subscription.render(cfg, secret.value, fmt=args.format, name=args.name)
+    if args.output:
+        out = Path(args.output).expanduser()
+        atomic.write_private(out, text.encode("utf-8"))   # 内容含密码，固定 0600
+        _out(args, {"format": args.format, "path": str(out), "bytes": len(text.encode("utf-8"))},
+             f"已写入 {out}（权限 0600，内容含明文密码）")
+        return EXIT_OK
+    if args.json:
+        _out(args, {"format": args.format, "content": text}, "")
+    else:
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    return EXIT_OK
+
+
+def cmd_sub(args, paths: Paths) -> int:
+    """查看订阅服务的状态和 URL；--rotate 换 token（旧 URL 立即失效）。"""
+    cfg = load_config(paths.config)
+    sub = cfg.subscription
+    token = subscription.rotate_token(paths) if args.rotate else subscription.ensure_token(paths)
+    urls = subscription.urls(cfg, token)
+    payload = {"enabled": sub.enabled, "listen": sub.listen, "port": sub.port, "tls": sub.tls,
+               "public_url": sub.public_url or None, "rotated": bool(args.rotate), "urls": urls}
+    if not sub.enabled:
+        text = ("订阅服务：未启用。\n"
+                "在 server.toml 里加 [subscription] enabled = true，然后运行 norain-server restart。\n"
+                "按现在的配置，启用后的地址是：\n"
+                f"  mihomo（hy2 + trojan）：{urls['mihomo']}\n"
+                f"  老 Clash（只含 trojan）：{urls['clash']}")
+    else:
+        lines = [f"订阅服务：已启用，监听 {sub.listen}:{sub.port}，传输 "
+                 + ("HTTPS" if sub.tls else "明文 HTTP")]
+        if not sub.tls:
+            lines.append("警告：明文 HTTP 时 URL 里的 token 就是访问密码，"
+                         "只在受信网络或 HTTPS 反向代理后使用")
+        lines.append(f"  mihomo（hy2 + trojan）：{urls['mihomo']}")
+        lines.append(f"  老 Clash（只含 trojan）：{urls['clash']}")
+        if not cfg.protocols.trojan.enabled:
+            lines.append("  注意：没有启用 trojan，老 Clash 那条订阅会返回「没有可用节点」")
+        if args.rotate:
+            lines.append("token 已更换：旧 URL 立即失效，所有客户端都要重新添加。")
+        text = "\n".join(lines)
+    _out(args, payload, text)
     return EXIT_OK
 
 
@@ -349,10 +401,20 @@ def build_status(paths: Paths) -> dict:
             for n, p, t in (("hysteria2", cfg.protocols.hysteria2, "udp"),
                             ("trojan", cfg.protocols.trojan, "tcp")) if p.enabled]
         status["config"] = {"valid": True, "warnings": migration_warnings(cfg)}
+        token = subscription.read_token(paths)
+        status["subscription"] = {
+            "enabled": cfg.subscription.enabled, "listen": cfg.subscription.listen,
+            "port": cfg.subscription.port, "tls": cfg.subscription.tls,
+            "public_url": cfg.subscription.public_url or None,
+            "listening": (subscription.probe_listening(cfg.subscription.listen,
+                                                       cfg.subscription.port)
+                          if cfg.subscription.enabled else None),
+            "urls": subscription.urls(cfg, token) if token else None}
     except NorainError as e:
         business = e.business_code
         status["config"] = {"valid": False, "errors": [f.as_dict() for f in e.field_errors] or e.message}
         status["protocols"] = []
+        status["subscription"] = None
 
     if cfg is not None:
         tags, tags_unknown = None, False
@@ -469,6 +531,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sec = sub.add_parser("secret", help="密码").add_subparsers(dest="sub", required=True)
     add(sec, "generate", cmd_secret_generate, "生成随机密码文件").add_argument("--force", action="store_true")
+
+    ex = add(sub, "export", cmd_export, "导出订阅内容（mihomo / 老 Clash / 链接 / base64）")
+    ex.add_argument("--format", choices=list(subscription.FORMATS), default="mihomo")
+    ex.add_argument("--name", default=subscription.NODE_PREFIX, help="节点名前缀")
+    ex.add_argument("-o", "--output", help="写到文件（权限 0600，内容含明文密码）")
+    sb = add(sub, "sub", cmd_sub, "查看订阅 URL；--rotate 更换 token")
+    sb.add_argument("--rotate", action="store_true", help="更换 token，旧 URL 立即失效")
 
     add(sub, "start", cmd_start, "启动")
     add(sub, "stop", cmd_stop, "停止（之后不会被自动拉起）")

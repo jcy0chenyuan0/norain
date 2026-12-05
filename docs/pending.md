@@ -20,6 +20,7 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 | `config edit`、`fix`                               | 外控制     | 已写  | 未验证                                            |
 | install / update / uninstall、systemd 注册、profile.d | 部署更新    | 已写  | 未验证                                            |
 | Windows：路径、计划任务自启、setx、netsh                      | 部署更新    | 已写  | 未验证；用户已确认保留（ADR 0001 修订）                       |
+| Clash / mihomo 订阅（`[subscription]`、`export`、`sub`）  | 新增（ADR 0017） | 已写 | 2026-12-05 用真实 mihomo v1.19.34 实测：配置检查通过、hy2 与 trojan 各真连一次、HTTPS 用 Let's Encrypt 证书从外网拉取 200；老 Clash Premium 未验证 |
 
 ## 客户端
 
@@ -40,6 +41,8 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 | 审批、启动测试、自适应选协议（auto）                        | 内控制     | 已写  | 未验证                                                      |
 | 配置类 / 控制类 / `-t` 调试                         | 外控制     | 已写  | `config show/validate`、`status`、`start`、`stop` 实测（真实二进制） |
 | install / uninstall、环境变量、`norain` 命令        | 部署      | 已写  | 未跑完整 install；用真实二进制 + 真实服务器 `start` 实测通过                 |
+| `connect`：填服务器和密钥一步连上 | 外控制 | 已写 | `--no-start` 与配置写入有 pytest；**真实启动未在本机跑**（要求不动本机网络） |
+| `server`：SSH 执行服务端指令、`clash` 取回配置 | 外控制 | 已写 | 2026-12-05 对真实服务器 `norain server status` / `norain server clash` 实测通过；老 Clash 未验证 |
 
 ## 待办：2026-11-27 用户提出的两项（代码未动，回头做）
 
@@ -232,3 +235,13 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 - 服务端 trojan 与 nginx 共存（共存部署里只启用了 hysteria2；trojan 在 IP+自签环境验过）
 - 客户端 `auto` 双协议：现有环境的 hysteria2 与 trojan **口令不同**，而配置模型只有一个
   `credential_ref`，因此实测只用单协议 hysteria2；双协议需要按协议分别配置口令（待设计）
+
+## 已知：客户端 slow 用例在本机失败（2026-12-05）
+
+`tests/test_client.py::test_port_conflict_and_restart_limit` 在 `--full` 下失败：连续重启达到上限后
+`status` 的 `business_code` 是 0 而不是 160。用 `git stash` 把本轮服务端改动移走后同样失败，
+**与本轮 Clash 订阅改动无关**；客户端不在本轮范围内，没有修。
+
+```bash
+python -m pytest tests/test_client.py::test_port_conflict_and_restart_limit -q -m slow
+```

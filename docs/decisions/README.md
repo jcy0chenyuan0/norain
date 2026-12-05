@@ -28,6 +28,7 @@
 | [0014](0014-secrets.md) | 秘密来源与脱敏 | 提议（暂按建议实现） | 1 |
 | [0015](0015-certificates.md) | 证书模式与 ACME | **已接受** | 1 |
 | [0016](0016-first-release-scope.md) | 首个可用版本范围 | **已接受** | 全部 |
+| [0017](0017-subscription.md) | 服务端提供 Clash / mihomo 订阅 | **已接受** | 服务端 |
 
 ## 模板
 

@@ -42,6 +42,22 @@ private_key = "/etc/norain-server/tls/privkey.pem"
 # domains = ["claude.ai", "claude.com", "anthropic.com", "anthropic.ai", "claudeusercontent.com", "cla.st"]
 # ip_cidr = ["104.16.0.0/12", "172.64.0.0/13"]
 
+# 可选：Clash / mihomo 订阅服务（ADR 0017）。默认关闭，打开后服务器会多监听一个端口。
+# 订阅内容按请求实时从本文件生成：改密码、改协议端口后客户端刷新订阅即生效；
+# 改 listen / port / tls / certificate 要 restart（reload 不会重建订阅监听）。
+# URL 里的 token 是唯一访问凭据（存在 <state>/subscription-token），`norain-server sub` 可查，
+# `norain-server sub --rotate` 换新（旧 URL 立即失效）。
+#   mihomo / Clash.Meta 内核：/mihomo.yaml（hy2 + trojan 各一条）
+#   老 Clash 内核：           /clash.yaml（只含 trojan；未启用 trojan 时返回「没有可用节点」）
+# [subscription]
+# enabled = true
+# listen = "::"
+# port = 8443
+# tls = true               # 明文 HTTP 时 URL 里的 token 就是密码，只建议在受信网络或反代后用
+# certificate = ""         # 留空用 [tls] 的证书；acme 模式必须显式填写（证书由 sing-box 申请）
+# private_key = ""
+# public_url = ""          # 反代后的对外前缀，例如 https://sub.example.com
+
 [service]
 check_interval_seconds = 30   # 健康检查间隔
 restart_limit = 3             # sing-box 连续重启上限
