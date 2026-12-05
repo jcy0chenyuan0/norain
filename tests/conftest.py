@@ -3,6 +3,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,18 @@ PASSWORD = "s3cr3t-Pa55w0rd-for-tests"
 # 硬保险：测试进程以及它启动的所有子进程（守护进程、看门狗）都不执行任何会读写系统网络、
 # 防火墙、计划任务、服务或注册表的命令（见 norain_core.osutil.NO_SYSTEM_ENV）。
 os.environ["NORAIN_NO_SYSTEM_CHANGES"] = "1"
+
+# 硬保险 2：进程内测试也不能碰用户真实的配置和状态。
+# 开发机通常已经装了 norain 客户端，全局有 NORAIN_CONFIG / NORAIN_HOME / NORAIN_STATE；
+# 只要某个用例忘了覆盖，Paths.from_env() 就会指向真实配置，一次写盘就把用户的配置改掉
+# （2026-12-05 真发生过：测试把真实 cfg.toml 写成了 example.test）。这里在会话级先把
+# 这四个变量指到临时目录，用例要隔离自己的环境时再显式覆盖。
+_TEST_ENV = Path(tempfile.mkdtemp(prefix="norain-test-env-"))
+for _key, _value in (("NORAIN_HOME", _TEST_ENV / "home"),
+                     ("NORAIN_CONFIG", _TEST_ENV / "home" / "cfg.toml"),
+                     ("NORAIN_STATE", _TEST_ENV / "state"),
+                     ("NORAIN_LOG", _TEST_ENV / "state" / "log")):
+    os.environ[_key] = str(_value)
 
 
 def free_port(kind=socket.SOCK_STREAM) -> int:

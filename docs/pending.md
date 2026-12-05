@@ -245,3 +245,16 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 ```bash
 python -m pytest tests/test_client.py::test_port_conflict_and_restart_limit -q -m slow
 ```
+
+## 2026-12-05 测试污染真实配置（已修）
+
+`tests/test_connect_server.py` 第一版在进程内跑 `clash --import` 时没有覆盖 `NORAIN_CONFIG`，
+而开发机上装着 norain 客户端、全局有 `NORAIN_CONFIG/HOME/STATE`，于是把用户真实的
+`%APPDATA%\norain\cfg.toml` 写成了测试值（`example.test` / 24443 / 明文测试密码）。
+
+- 影响面：只有磁盘上的配置文件。当时在跑的 sing-box 用的是内存里的旧配置，
+  `business_code = 0`，出站仍是真实服务器，**没有换过线路**。
+- 恢复：从 `%LOCALAPPDATA%\norain\backups` 的 11/29 备份还原 `[proxy]` 段（保留之后由
+  自维持模块写入的 `dns.strategy`），并用真实 `sing-box check` 校验通过。
+- 防复发：`tests/conftest.py` 现在在会话级把 `NORAIN_HOME/CONFIG/STATE/LOG` 指到临时目录；
+  全量测试跑完真实 `cfg.toml` 的 SHA-256 不变。
