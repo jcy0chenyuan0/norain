@@ -13,6 +13,7 @@
         once <monitor|select|route|rules-update|rules-rollback|scan> [参数]   一次性执行某个功能
         install | uninstall
 诊断类  check                                  逐步骤检查链路，指出第一个失败的步骤（只读）
+        compat                                 检测与本机其他代理 / 加速器的冲突（只读）
 调试类  任何命令加 -t：执行后显示每个模块的运行情况和最近一次的返回结果
 
 所有指令返回明确的退出码（norain_core.errors）。
@@ -38,8 +39,8 @@ from norain_core.errors import (BIZ_BINARY_MISSING, BIZ_OK, BIZ_PROCESS_EXITED, 
 from norain_core.log import Logger, RotatingFile, new_op_id
 from norain_core.state import RUNNING, STOPPED, get_desired, op_lock, read_json, set_desired
 
-from . import (block, boot, checkup, control, generate, install, maintain, model, monitor, remote, repair,
-               rules, runner, subimport)
+from . import (block, boot, checkup, compat, control, generate, install, maintain, model, monitor, remote,
+               repair, rules, runner, subimport)
 from .model import load_config, warnings_of
 from .paths import Paths
 
@@ -450,15 +451,26 @@ def _stop(paths: Paths, op_id: str) -> None:
     maintain.kill_watchdog(paths)
 
 
+def _compat_warnings(cfg: model.ClientConfig) -> list[str]:
+    """启动时顺带报告其他代理 / 加速器冲突。检测出错不该让启动失败。"""
+    try:
+        return compat.warnings(cfg)
+    except Exception:  # noqa: BLE001 只读检测的意外不能挡住启动
+        return []
+
+
 def cmd_start(args, paths: Paths) -> int:
     op_id = new_op_id()
     was_blocked = block.is_active(paths)
     with op_lock(paths.lock, op="start", op_id=op_id):
         prep = _start(paths, op_id)
+    warns = _compat_warnings(prep.cfg)
     _out(args, {"state": "running", "op_id": op_id, "block_released": was_blocked,
-                "local_proxy": {"listen": prep.cfg.local.listen, "port": prep.cfg.local.port}},
+                "local_proxy": {"listen": prep.cfg.local.listen, "port": prep.cfg.local.port},
+                "warnings": warns},
          "已启动" + ("（已自动解除阻断模式）" if was_blocked else "") + "\n" + _local_proxy_hint(prep.cfg)
-         + "\n启动测试（监控）在后台进行，运行 norain status 查看结果。")
+         + "\n启动测试（监控）在后台进行，运行 norain status 查看结果。"
+         + "".join(f"\n警告：{w}" for w in warns))
     return EXIT_OK
 
 
@@ -486,7 +498,9 @@ def cmd_restart(args, paths: Paths) -> int:
         runner.backend(prep.paths).stop(timeout=40)
         maintain.kill_watchdog(paths)
         prep = _start(paths, op_id)
-    _out(args, {"state": "running", "op_id": op_id}, "已重启\n" + _local_proxy_hint(prep.cfg))
+    warns = _compat_warnings(prep.cfg)
+    _out(args, {"state": "running", "op_id": op_id, "warnings": warns},
+         "已重启\n" + _local_proxy_hint(prep.cfg) + "".join(f"\n警告：{w}" for w in warns))
     return EXIT_OK
 
 
@@ -600,6 +614,14 @@ def cmd_check(args, paths: Paths) -> int:
     else:
         print(checkup.report_text(res))
     return EXIT_OK if res["ok"] else EXIT_FAILURE
+
+
+def cmd_compat(args, paths: Paths) -> int:
+    """只读：报告与本机其他代理 / 加速器的冲突和进程放行情况。"""
+    cfg = load_config(paths.config)
+    detected = compat.detect(cfg)
+    _out(args, detected, compat.report_text(detected))
+    return EXIT_OK
 
 
 def cmd_logs(args, paths: Paths) -> int:
@@ -898,6 +920,7 @@ def build_parser() -> argparse.ArgumentParser:
     ck.add_argument("--only", nargs="+", metavar="STEP",
                     help="只显示这些步骤（前置步骤仍会运行）："
                          + "、".join(k for k, _, _ in checkup.STEPS))
+    add(sub, "compat", cmd_compat, "检测本机其他代理 / 加速器的冲突（只读）")
     rn = add(sub, "run", cmd_run, "前台运行内控制模块")
     rn.add_argument("--autostart", action="store_true", help="期望状态不是 running 时直接退出")
     lg = add(sub, "logs", cmd_logs, "查看日志")

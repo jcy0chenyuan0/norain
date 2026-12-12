@@ -139,7 +139,17 @@ def test_full_config_generation(client):
     assert {"protocol": "dns", "action": "hijack-dns"} in rr
     assert {"inbound": "probe-hysteria2", "action": "route", "outbound": "proxy-alt"} in rr
     order = [r.get("outbound") for r in rr if "domain_suffix" in r or "rule_set" in r]
-    assert order == ["proxy", "direct", "proxy", "direct"]   # 白名单 → 黑名单 → 学到的 → 规则集
+    # 白名单 → 黑名单 → Steam 社区 → Steam 直连 → 学到的 → 规则集
+    assert order == ["proxy", "direct", "proxy", "direct", "proxy", "direct"]
+    # 代理服务器自身直连（ssh 不回环）：域名服务器在这里还没解析，只有 domain 规则兜底
+    assert {"domain": ["example.test"], "action": "route", "outbound": "direct"} in rr
+    # 其他代理 / 加速器进程直连，排在显式名单之前
+    process_rules = [r for r in rr if "process_name" in r]
+    assert len(process_rules) == 1 and process_rules[0]["outbound"] == "direct"
+    assert process_rules[0]["process_name"][:1] == ["FlClash.exe"]
+    first_proxy_domain = next(i for i, r in enumerate(rr)
+                              if r.get("outbound") == "proxy" and "domain_suffix" in r)
+    assert rr.index(process_rules[0]) < first_proxy_domain
     assert doc["route"]["final"] == "proxy" and doc["route"]["auto_detect_interface"] is True
     dns = doc["dns"]
     assert dns["final"] == "dns-proxy" and "independent_cache" not in dns

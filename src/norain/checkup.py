@@ -21,7 +21,7 @@ from norain_core import apply as core_apply
 from norain_core import osutil, singbox as singbox_core, sysproxy
 from norain_core.errors import NorainError
 
-from . import block, control, generate, model, probe, runner, rules
+from . import block, compat, control, generate, model, probe, runner, rules
 from .paths import Paths
 
 OK = "ok"        # 通过
@@ -267,6 +267,29 @@ def _step_takeover(c: _Ctx) -> tuple[str, str, dict]:
     return OK, f"{mode} 模式不做系统级接管：按代理设置走 {cfg.local.listen}:{cfg.local.port}", data
 
 
+def _step_compat(c: _Ctx) -> tuple[str, str, dict]:
+    """本机其他代理 / 加速器：只报告，不判链路失败（见 compat.py）。"""
+    assert c.cfg is not None
+    if not c.cfg.compat.detect:
+        return SKIP, "compat.detect = false，已关闭其他代理 / 加速器检测", {"enabled": False}
+    detected = compat.detect(c.cfg)
+    warnings_ = [item for item in detected["conflicts"] if item["severity"] == "warning"]
+    infos = [item for item in detected["conflicts"] if item["severity"] != "warning"]
+    if warnings_:
+        return WARN, "；".join(item["message"] for item in warnings_), detected
+    if detected["errors"]:
+        return WARN, "检测不完整：" + "、".join(detected["errors"]), detected
+    parts: list[str] = []
+    if detected["bypass"]["running"]:
+        parts.append("已放行 " + "、".join(item["name"] for item in detected["bypass"]["running"]))
+    if detected["listeners"]:
+        parts.append("其他代理端口 " + "、".join(f"{i['address']}:{i['port']}"
+                                                for i in detected["listeners"]))
+    if infos:
+        parts.append("提示：" + "；".join(item["message"] for item in infos))
+    return OK, "；".join(parts) or "没有检测到其他代理 / 加速器", detected
+
+
 def _step_block(c: _Ctx) -> tuple[str, str, dict]:
     st = block.status(c.paths)
     data = {k: st.get(k) for k in ("active", "code", "engaged_at", "repairing", "backend")}
@@ -289,6 +312,7 @@ STEPS: list[tuple[str, str, object]] = [
     ("dns", "DNS 解析位置", _step_dns),
     ("routing", "分流规则", _step_routing),
     ("takeover", "接管方式（TUN / 系统代理）", _step_takeover),
+    ("compat", "其他代理 / 加速器", _step_compat),
     ("block", "阻断模式", _step_block),
 ]
 

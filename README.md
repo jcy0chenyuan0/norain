@@ -15,8 +15,11 @@ pip install norain
 
 同一个包提供两个命令：`norain`（客户端）和 `norain-server`（服务端）。
 
-**当前版本为 0.2.5。** 必要档测试 236 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
-0.2.5 加的是 **Clash / mihomo 兼容**：服务端 `[subscription]` 段生成订阅（`norain-server sub`
+**当前版本为 0.2.6。** 必要档测试 257 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
+0.2.6 是 **共存版**：`[compat]` 检测并放行本机其他代理 / 加速器（`norain compat`），
+Steam 商店 / 下载 / CDN 走国内直连、社区走代理，代理服务器地址直连让 SSH 不回环。
+设计见 [docs/decisions/0018](docs/decisions/0018-coexistence.md)。
+0.2.5 加的 **Clash / mihomo 兼容**：服务端 `[subscription]` 段生成订阅（`norain-server sub`
 打印 URL、`norain-server export` 导出 mihomo / 老 Clash / 链接 / base64），客户端
 `norain connect <服务器> <密钥>` 一行连上、`norain server <指令>` 走 SSH 在服务端执行并把结果传回
 （`norain server clash --import` 直接把服务端的 Clash 配置写进本机）。设计见
@@ -26,8 +29,10 @@ pip install norain
 
 已在真实环境验证过的部分包括生成配置通过 `sing-box 1.14.4 check`、本地端到端隧道、TUN 路由接管与还原、
 Windows 防火墙阻断与解除、nftables 阻断、系统代理写入与还原、服务端 install/reload/fix/update/uninstall、
-systemd 开机自启（真实重启）、真实 ACME 签发。**仍未验证**：客户端与 Linux 的安装流程、TUN 的实际流量、
-监控错误码、自维持互拉、分流学习闭环。逐项见 [docs/pending.md](docs/pending.md)。
+systemd 开机自启（真实重启）、真实 ACME 签发。0.2.6 的 `norain compat` 已在本机（潮汐加速在跑）
+真机跑通，新规则也过了真实 `sing-box check`。**仍未验证**：客户端与 Linux 的安装流程、TUN 的实际流量、
+Steam 实际下载 / 社区分流、TUN 下进程匹配的真实命中、SSH 实际不回环、监控错误码、自维持互拉、
+分流学习闭环。逐项见 [docs/pending.md](docs/pending.md)。
 
 优先级：以最初目标 [docs/reference/original-goals.md](docs/reference/original-goals.md) 为准，除非有硬性 bug。
 
@@ -47,6 +52,7 @@ norain repair file|builtin|full|reload  # 四种修复
 norain block status|off                 # 阻断模式；off = 手动解除（未修复时需 --force）
 norain once monitor                     # 一次性执行某个模块的某个功能
 norain check                            # 逐步骤检查链路，指出第一个失败的步骤（--json 供脚本）
+norain compat                           # 检测本机其他代理 / 加速器的 TUN、端口、系统代理冲突
 norain status -t                        # -t：显示每个模块的运行情况和返回结果
 norain uninstall
 ```
@@ -59,6 +65,31 @@ norain server clash                        # 取回服务端那份 Clash 配置�
 norain server clash --legacy --save sub.yaml   # 老 Clash 内核那份，存成 0600 文件
 norain server clash --import               # 直接写进本机配置，再 norain start 生效
 ```
+
+## 与其他代理 / 加速器共存（0.2.6）
+
+本机同时开着潮汐加速、Clash / mihomo 或 v2ray 时，norain 的 TUN 会把它们的隧道也接进来。
+0.2.6 的处理是：检测 + 放行，不自动切换接管方式。
+
+```toml
+[compat]
+# tun 模式下这些进程的流量直连；进程名按任务管理器写，Windows 带 .exe
+direct_processes = ["FlClash.exe", "FlClashCore.exe", "mihomo.exe", "v2rayN.exe"]
+detect = true          # norain start / check / compat 时检测冲突
+```
+
+```bash
+norain compat          # 列出其他 TUN、地址冲突、对方进程 / 端口、系统代理和修复命令
+norain check           # 第 11 步「其他代理 / 加速器」；冲突只标「注意」，不影响链路结论
+```
+
+两个 TUN 同时开仍然不能共存：norain 的默认 TUN 地址取自 mihomo，和 Clash 系默认值相同。
+`norain compat` 会指出冲突并给出 `norain config set tun.address …` 的修复命令；要么只留一个
+TUN，要么把 norain 换成 `system-proxy`。检测只读，不会替你改路由。
+
+Steam 与 SSH 不需要额外配置：`routing.steam_direct = true`（默认）让商店 / 下载 / CDN 直连、
+社区走代理；`routing.server_direct = true`（默认）让代理服务器自身的地址直连，SSH 管理和
+`norain server` 不会绕进 hy2 隧道。
 
 ## 服务端
 

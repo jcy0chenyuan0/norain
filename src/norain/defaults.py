@@ -40,3 +40,21 @@ ISOLATION_ALLOWLIST = [
     'api.bilibili.com', 'www.zhihu.com', 'zhihu.com', 'api.zhihu.com', 'hdslb.com', 'zhimg.com',
     'bilivideo.com',
 ]
+
+# [compat] direct_processes 的默认值：本机装了哪些「别的代理 / 加速器」就放行哪些进程。
+# tun 模式下 norain 会接管全部流量，加速器自己的隧道（连它的服务器的那条连接）也会被
+# 卷进 norain，结果是加速器看起来「连上了但不加速」。这些进程的流量改为直连。
+#
+# 进程名要和任务管理器 / `ps` 里看到的一致；Windows 带 .exe，Linux 不带。用户可以删改，
+# 但删掉 FlClash* 之后本机的潮汐加速（FlClash 内核）就会重新被 TUN 劫持。
+OTHER_PROXY_PROCESSES = [
+    # 潮汐加速（FlClash 内核：UI、内核、服务）
+    'FlClash.exe', 'FlClashCore.exe', 'FlClashHelperService.exe', 'flclash',
+    # Clash / mihomo 系
+    'clash.exe', 'clash-meta.exe', 'mihomo.exe', 'verge-mihomo.exe', 'Clash Verge.exe',
+    'clash', 'mihomo',
+    # v2ray / xray 系
+    'v2rayN.exe', 'v2ray.exe', 'xray.exe', 'nekoray.exe', 'nekobox.exe', 'v2ray', 'xray',
+    # Steam 加速器 / 工具
+    'Steam++.exe', 'Watt Toolkit.exe',
+]

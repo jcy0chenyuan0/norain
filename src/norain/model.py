@@ -135,6 +135,42 @@ class Routing(_Strict):
     learn: bool = True                   # 按最初目标的试连流程自动改判并加入名单
     update_interval_hours: float = Field(24, ge=0)   # 规则集自更新间隔，0 表示不自动更新
     allow_lan_in_isolation: bool = True
+    # 代理服务器自身的地址（域名 / IP）一律直连。TUN 接管全部流量时，否则连到服务器的
+    # SSH、健康检查、Web 管理都会先绕进 hy2 隧道再回到服务器——隧道一坏就再也连不上机器，
+    # 这正是「ssh 不回环」要解决的问题。见 ADR 0018。
+    server_direct: bool = True
+    # Steam 商店 / 下载 / CDN 直连，社区 / 聊天走代理；域名组在 catalog.py。
+    steam_direct: bool = True
+
+
+class Compat(_Strict):
+    """与本机其他代理 / 加速器共存（2026-12-12，ADR 0018）。
+
+    tun 模式会接管全部流量，包括加速器连它自己服务器的那条连接：加速器于是能打开界面、
+    却加不了速。``direct_processes`` 里的进程改为直连，把加速器自己的隧道让出来；
+    ``detect`` 打开时，启动和 ``norain check`` 会报告 TUN 地址 / 端口 / 系统代理冲突。
+
+    只在 tun 模式下生成进程放行规则：mixed / system-proxy 由应用自己选择代理，
+    用户既然指定了 norain，就不该再被进程规则悄悄改走直连。
+    """
+    direct_processes: list[str] = Field(default_factory=lambda: list(defaults.OTHER_PROXY_PROCESSES))
+    detect: bool = True
+
+    @field_validator("direct_processes")
+    @classmethod
+    def _process_names(cls, values: list[str]) -> list[str]:
+        out: list[str] = []
+        for raw in values:
+            name = raw.strip()
+            if not name:
+                raise ValueError("进程名不能为空")
+            if "/" in name or "\\" in name:
+                raise ValueError(f"{name!r} 是路径；这里只写进程名，例如 FlClash.exe")
+            if not name.isprintable():
+                raise ValueError(f"{name!r} 含不可打印字符")
+            if name not in out:
+                out.append(name)
+        return out
 
 
 class Dns(_Strict):
@@ -196,6 +232,7 @@ class ClientConfig(_Strict):
     proxy: Proxy = Proxy()
     tun: Tun = Tun()
     routing: Routing = Routing()
+    compat: Compat = Compat()
     dns: Dns = Dns()
     monitor: Monitor = Monitor()
     maintain: Maintain = Maintain()
@@ -496,6 +533,9 @@ def warnings_of(cfg: ClientConfig) -> list[str]:
     if cfg.proxy.traffic_mode != "tun":
         out.append(f"traffic_mode = {cfg.proxy.traffic_mode}：只有使用本地代理的程序才走代理，不是全局接管；"
                    "DNS 分流只在 tun 模式下对全部程序生效")
+    if cfg.compat.direct_processes and cfg.proxy.traffic_mode != "tun":
+        out.append(f"compat.direct_processes 里的 {len(cfg.compat.direct_processes)} 个进程只在 tun 模式下放行；"
+                   f"现在是 {cfg.proxy.traffic_mode}，进程规则不生效")
     if not cfg.monitor.enabled:
         out.append("监控已关闭：自维持模块无法发现链路故障，也不会触发阻断")
     if os.name == "nt" and (cfg.proxy.password or cfg.proxy.credential_ref.startswith("file:")):

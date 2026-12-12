@@ -73,6 +73,12 @@ def _wire(monkeypatch, paths, cfg, **over):
     monkeypatch.setattr(checkup.rules, "Geo", lambda *a, **k: _Geo(ok["home"]))
     monkeypatch.setattr(checkup.sysproxy, "read", lambda: ok["sysproxy"])
     monkeypatch.setattr(checkup, "interface_exists", lambda name: ok["interface"])
+    monkeypatch.setattr(checkup.compat, "detect", lambda cfg: {
+        "enabled": True, "traffic_mode": cfg.proxy.traffic_mode,
+        "tun": {"interface": cfg.tun.interface_name, "addresses": list(cfg.tun.address)},
+        "bypass": {"configured": [], "applied": False, "running": []},
+        "other_tun": [], "processes": [], "listeners": [], "system_proxy": None,
+        "conflicts": [], "errors": []})
     monkeypatch.setattr(checkup.block, "status", lambda p: {
         "active": ok["block_active"], "code": 600 if ok["block_active"] else None,
         "engaged_at": "2026-11-29T12:00:00-0500" if ok["block_active"] else None,
@@ -129,7 +135,7 @@ def test_failure_stops_chain_at_process(env, monkeypatch):
     assert res["ok"] is False
     assert res["first_failure"]["step"] == "process"
     assert steps["process"]["status"] == "fail"
-    for later in ("inbound", "server", "egress", "exit", "dns", "routing", "takeover", "block"):
+    for later in ("inbound", "server", "egress", "exit", "dns", "routing", "takeover", "compat", "block"):
         assert steps[later]["status"] == "skip"
         assert "前一步" in steps[later]["detail"]
 
@@ -194,6 +200,21 @@ def test_block_active_is_a_warning_not_a_failure(env, monkeypatch):
     assert res["ok"] is True
     assert _steps(res)["block"]["status"] == "warn"
     assert "norain block off" in _steps(res)["block"]["detail"]
+
+
+def test_other_proxy_conflict_is_a_warning_not_a_failure(env, monkeypatch):
+    paths, cfg = env
+    _wire(monkeypatch, paths, cfg)
+    monkeypatch.setattr(checkup.compat, "detect", lambda _cfg: {
+        "enabled": True, "conflicts": [{"kind": "tun_adapter", "severity": "warning",
+                                        "message": "检测到另一个 TUN：Tidal", "fix": "关掉它"}],
+        "other_tun": [{"name": "Tidal", "addresses": [], "same_address": []}],
+        "processes": [], "listeners": [], "system_proxy": None, "errors": [],
+        "bypass": {"configured": [], "applied": False, "running": []}})
+    res = checkup.run(paths)
+    assert res["ok"] is True                     # 共存冲突不是链路故障
+    assert _steps(res)["compat"]["status"] == "warn"
+    assert "Tidal" in _steps(res)["compat"]["detail"]
 
 
 # ---- 4. TUN 模式下「直连」不能走裸连接 --------------------------------------------

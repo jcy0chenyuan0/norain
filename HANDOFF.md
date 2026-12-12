@@ -56,9 +56,10 @@
 | 模块 | 文件 | 要点 |
 |---|---|---|
 | 代理 | `proxy.py`、`generate.py` | 被监督的 sing-box；mixed / system-proxy / TUN |
-| 分流 | `generate.py`、`routing.py`、`rules.py` | 名单 + 规则集写进 sing-box；「试连 → 改判 → 加入名单」做成事后学习 |
+| 分流 | `generate.py`、`routing.py`、`rules.py`、`catalog.py` | 名单 + 规则集写进 sing-box；「试连 → 改判 → 加入名单」做成事后学习；Steam 内置域名组（直连 / 社区代理）在 `catalog.py` |
+| 共存 | `compat.py` | 检测其他代理 / 加速器（TUN 适配器与地址、进程、本地端口、系统代理）；`norain compat` 与 `check` 的第 11 步只报告，不自动切换接管方式 |
 | 监控 | `monitor.py`、`probe.py` | 错误码 100/301/400/401/600/604/606，带防抖动 |
-| 诊断 | `checkup.py` | `norain check`：11 个有序步骤逐项检查，指出第一个失败的步骤，只读 |
+| 诊断 | `checkup.py` | `norain check`：12 个有序步骤逐项检查，指出第一个失败的步骤，只读 |
 | 自维持 | `maintain.py` | 进程内的 Maintainer + 独立的看门狗进程互拉 |
 | 阻断 | `block.py` | Windows 防火墙规则 / nftables 独立表；弹窗；手动解除 |
 | 修复 | `repair.py` | file / builtin / full / reload 四级 |
@@ -158,6 +159,14 @@ python3 -m pytest -q
 - 阻断模式按 IP 放行，不区分端口。
 - 分流学习依赖 sing-box 的 info 级别日志；`logging.level` 调到 warn 或 error 后学习失效。
 - 修复期间（`repairing` 阶段）命令行对单个模块的启停会被内控制拒绝，稍后重试即可。
+- **两个 TUN 同时开着仍然不能共存**（0.2.6）：norain 的默认 TUN 地址取自 mihomo，与 Clash /
+  潮汐加速等默认值相同；`norain compat` / `check` 只报告冲突并给出修复命令，不会自动切换
+  接管方式。要同时用，只能关掉一个 TUN、改 `[tun] address`，或把 norain 改成 system-proxy。
+- **进程放行与 fake-ip 的边界**（0.2.6）：`[compat] direct_processes` 只对能识别出进程的
+  TCP/UDP 连接生效；被放行的进程如果访问的是「走代理的域名」，fake-ip 会给它假 IP，直连
+  可能失败。加速器访问自己的域名不受影响。
+- **Steam 内置策略只覆盖域名**（0.2.6）：商店 / 下载 / CDN 直连、社区走代理；游戏服务器
+  按 IP / UDP 连接，不在这一项范围内。
 - `docs/architecture-audit.md`、`docs/reports/phase-*.md` 是早期阶段的快照，里面「未实现」的描述已经过时，以 `docs/pending.md` 为准。
 
 ## 开发环境

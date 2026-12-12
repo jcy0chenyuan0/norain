@@ -43,6 +43,50 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 | install / uninstall、环境变量、`norain` 命令        | 部署      | 已写  | 未跑完整 install；用真实二进制 + 真实服务器 `start` 实测通过                 |
 | `connect`：填服务器和密钥一步连上 | 外控制 | 已写 | `--no-start` 与配置写入有 pytest；**真实启动未在本机跑**（要求不动本机网络） |
 | `server`：SSH 执行服务端指令、`clash` 取回配置 | 外控制 | 已写 | 2026-12-05 对真实服务器 `norain server status` / `norain server clash` 实测通过；老 Clash 未验证 |
+| 其他代理 / 加速器共存（`[compat]`、`norain compat`） | 分流（新增，ADR 0018） | 已写 | 检测与生成用例；2026-12-12 在本机（潮汐加速 / FlClashHelperService 在跑）跑通 `norain compat`；TUN 下进程匹配的真实命中待观察 |
+| Steam 国内直连（`routing.steam_direct`） | 分流（新增，ADR 0018） | 已写 | 生成的路由 + DNS 有用例并过真实 `sing-box check`；实际下载 / 社区打开未逐条实测 |
+| 服务器直连、SSH 不回环（`routing.server_direct`） | 分流（新增，ADR 0018） | 已写 | IP / 域名两种规则有用例；真实 SSH 是否不再经过隧道未实测 |
+
+## 0.2.6（2026-12-12）：加速器兼容、Steam 走国内、SSH 不回环
+
+用户原话：「更新下一个版本：加速器（其他代理兼容性），steam走国内，ssh不回环」。
+设计与取舍见 [ADR 0018](decisions/0018-coexistence.md)。
+
+**加速器 / 其他代理兼容**
+
+- 新增 `[compat]` 段：`direct_processes`（默认放行本机潮汐加速 FlClash 系 + 常见 Clash /
+  v2ray 进程）、`detect`（默认 true）。tun 模式下这些进程的流量直连，加速器自己的隧道
+  不再被 norain 的 TUN 卷进去。
+- 新增 `norain compat`（只读，`--json`）：报告其他 TUN 适配器、TUN 地址冲突（两边默认值
+  都取自 mihomo，`fdfe:dcba:9876::1/126` 会撞）、其他代理进程与监听端口、Windows 系统
+  代理指向；每项冲突都带可执行的修复命令。
+- `norain start` / `norain restart` 会打印 warning 级冲突；`norain check` 新增第 11 步
+  `compat`。**共存冲突不判链路失败**，退出码只反映链路是否真的断了。
+- norain **不会**在检测到冲突时自动切换接管方式：静默改路由比不兼容更难排查。
+
+**Steam 走国内**
+
+- 新增 `routing.steam_direct`（默认 true）。内置域名组在 `src/norain/catalog.py`：
+  商店 / 下载 / CDN（steampowered、steamcontent、steamstatic、steamserver …）直连；
+  社区 / 聊天 / 社区图片 / 直播（steamcommunity、steamusercontent、steam-chat、steam.tv）
+  走代理。路由和 DNS 成对生成，下载域名不会拿到国外 CDN 的 IP。
+- 显式名单仍优先于内置策略；用户把某个 Steam 域名写进 direct_domains / proxy_domains
+  即可覆盖。
+
+**SSH 不回环**
+
+- 新增 `routing.server_direct`（默认 true）。`proxy.server` 是 IP 时写 `ip_cidr`；是域名时
+  写 `domain` 并把渲染配置时解析到的 IP 一起写进 `ip_cidr`（SSH 没有 SNI，只写域名会漏）。
+  到服务器的 SSH / 管理流量因此直连，hy2 隧道断了也能从客户端连上去修。
+- 解析在独立线程里做（2 秒上限），失败时保留域名规则兜底，不会拖住启动。
+
+**验证**
+
+- 新增 `tests/test_compat.py`（检测、进程放行、Steam、服务器直连、配置校验、CLI）。
+- 生成的配置（含 `process_name`、Steam 两个域名组、服务器 `ip_cidr`、fake-ip）用真实
+  `sing-box 1.14.4 check` 通过。
+- 未验证：TUN 下进程匹配的真实命中、Steam 实际下载 / 社区分流、SSH 实际不再回环；
+  两个 TUN 同时开仍然不能共存（只报告，不自动处理）。
 
 ## 待办：2026-11-27 用户提出的两项（代码未动，回头做）
 
@@ -91,9 +135,9 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 
 ### 2. 功能：`check` 模式，逐步骤链路检测
 
-**已实现（2026-11-29）：** `norain check`（`src/norain/checkup.py`），11 个有序步骤，
-只读，`--json` 供脚本用，退出码只看有没有失败步骤。步骤定义、判定、输出示例见
-[docs/check.md](check.md)；测试见 `tests/test_check.py`（17 项）。
+**已实现（2026-11-29）：** `norain check`（`src/norain/checkup.py`），12 个有序步骤
+（0.2.6 起多了第 11 步 `compat`），只读，`--json` 供脚本用，退出码只看有没有失败步骤。
+步骤定义、判定、输出示例见 [docs/check.md](check.md)；测试见 `tests/test_check.py`。
 
 两个实现上的取舍写进了 check.md：TUN 模式下「直连」必须走 `probe-direct` 入口（裸连接量到的
 是代理出口）；hysteria2 走 UDP 没有明文握手，第 5 步只能确认包发得出去，对端是否在线由

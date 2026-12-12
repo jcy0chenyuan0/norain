@@ -64,6 +64,7 @@ def default_config_text(paths: Paths, *, server: str, credential_ref: str, traff
     white = _toml_list(defaults.PROXY_DOMAINS)
     black = _toml_list(defaults.DIRECT_DOMAINS)
     blue = _toml_list(defaults.ISOLATION_ALLOWLIST)
+    others = _toml_list(defaults.OTHER_PROXY_PROCESSES)
     return f"""# 由 norain install 生成。修改后运行 norain config validate 和 norain restart
 # 默认值取自本机 sing-box.json：混合入口 127.0.0.1:1082、国内直连其余走隧道、
 # 白名单是原来那组强制走代理的 domain_suffix（见 src/norain/defaults.py）。
@@ -102,6 +103,17 @@ proxy_domains = {white}
 direct_domains = {black}
 # 蓝名单：阻断模式下仍允许的连接。取自原来杀开关的 $allowSites
 isolation_allowlist = {blue}
+# 代理服务器自身的地址直连：TUN 接管全部流量时，SSH / 管理流量不会绕进隧道再回到服务器
+server_direct = true
+# Steam 商店 / 下载 / CDN 直连，社区 / 聊天走代理（域名组在 src/norain/catalog.py）
+steam_direct = true
+
+[compat]
+# 其他代理 / 加速器的进程：tun 模式下它们的流量直连，避免被 norain 的 TUN 劫持。
+# 本机装的是潮汐加速（FlClash 内核）；换加速器后按任务管理器里的进程名改。
+direct_processes = {others}
+# 启动和 norain check 时检测 TUN 地址 / 端口 / 系统代理冲突
+detect = true
 
 [dns]
 mode = "split"

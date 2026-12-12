@@ -7,13 +7,15 @@ independent_cache、TUN 的 stack 等）；生成的客户端配置已用真实 
   入站  mixed-in（本地代理）、tun-in（traffic_mode = tun）、
         probe-direct / probe-<协议>（监控和自适应选协议用的本地探测入口，不受分流规则影响）
   出站  proxy（当前使用的协议）、proxy-alt（auto 时的另一个协议）、direct
-  路由  探测入口 → 私有地址直连 → 白名单 → 黑名单 → 学到的名单 → 规则集（国内直连）→ 默认动作
+  路由  探测入口 → 私有地址直连 → 代理服务器直连 → 加速器/其他代理进程直连 →
+        白名单 → 黑名单 → Steam 内置分流 → 学到的名单 → 规则集（国内直连）→ 默认动作
   DNS   白名单和默认动作走代理侧 DNS；黑名单和国内规则集走国内 DNS；代理侧失败不回落国内（防泄漏）
 """
 
 from __future__ import annotations
 
 import ipaddress
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,6 +24,7 @@ from norain_core.secrets import Secret, resolve
 from norain_core.state import read_json
 from norain_core.supervisor import Listener
 
+from . import catalog, probe
 from .model import KNOWN_RULE_SETS, PROTOCOLS, SCHEMA_VERSION, ClientConfig, split_entries
 from .paths import Paths
 
@@ -86,6 +89,65 @@ def _is_ip(s: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def resolve_server_ips(cfg: ClientConfig, timeout: float = 2.0) -> list[str]:
+    """解析代理服务器的域名，给「服务器直连」规则补上 IP。
+
+    为什么需要：TUN 下 ssh / RDP / 管理页面连的是 IP，SSH 没有 SNI，sing-box 匹配不到
+    `domain` 规则；只写域名规则时这些连接仍会绕进隧道（「ssh 回环」）。解析出 IP 后
+    写成 `ip_cidr`，就不会回环。
+
+    解析放在线程里并设上限：启动路径不能被一个坏 DNS 卡住。失败时返回空列表——生成的
+    配置里仍有 domain 规则兜底，代理本身不会被弄坏（只是域名服务器可能仍然回环）。
+    """
+    server = cfg.proxy.server.strip()
+    if not server:
+        return []
+    if _is_ip(server):
+        return [server]
+    found: list[str] = []
+    done = threading.Event()
+
+    def work() -> None:
+        try:
+            found.extend(probe.system_resolve(server))
+        except Exception:  # noqa: BLE001 解析失败不是启动失败
+            pass
+        finally:
+            done.set()
+
+    threading.Thread(target=work, name="norain-resolve-server", daemon=True).start()
+    done.wait(timeout)
+    return sorted({ip for ip in found if _is_ip(ip)})[:8]
+
+
+def _server_direct_rule(cfg: ClientConfig, server_ips: list[str]) -> dict | None:
+    """代理服务器自身的地址直连：SSH / 管理流量不回环，隧道坏了也能连上去修。"""
+    if not cfg.routing.server_direct:
+        return None
+    server = cfg.proxy.server.strip()
+    if not server:
+        return None
+    rule: dict = {"action": "route", "outbound": "direct"}
+    if _is_ip(server):
+        rule["ip_cidr"] = [server]
+        return rule
+    rule["domain"] = [server.lower()]
+    ips = sorted({ip for ip in server_ips if _is_ip(ip)})
+    if ips:
+        rule["ip_cidr"] = ips
+    return rule
+
+
+def _process_direct_rule(cfg: ClientConfig) -> dict | None:
+    """加速器 / 其他代理进程直连（只在 tun 模式下生成，见 model.Compat）。"""
+    if cfg.proxy.traffic_mode != "tun":
+        return None
+    names = [n for n in cfg.compat.direct_processes if n.strip()]
+    if not names:
+        return None
+    return {"process_name": names, "action": "route", "outbound": "direct"}
 
 
 def _outbound(cfg: ClientConfig, protocol: str, password: str, tag: str) -> dict:
@@ -178,6 +240,13 @@ def _dns(cfg: ClientConfig, learned: dict, geosite_tags: list[str], strategy: st
         add(cfg.routing.proxy_domains, "dns-fakeip", query_type=fake_query_types)
     add(cfg.routing.proxy_domains, "dns-proxy")     # 白名单：恒用服务器侧解析
     add(cfg.routing.direct_domains, "dns-direct")   # 黑名单：国内 DNS
+    if cfg.routing.steam_direct:
+        # Steam 的路由与 DNS 必须成对：只改路由会让下载域名拿到国外 CDN 的 IP。
+        # 社区组排在直连组之前，community.akamai.steamstatic.com 才能先命中代理。
+        if use_fakeip:
+            add(catalog.STEAM_PROXY, "dns-fakeip", query_type=fake_query_types)
+        add(catalog.STEAM_PROXY, "dns-proxy")
+        add(catalog.STEAM_DIRECT, "dns-direct")
     if hosts and not use_fakeip:
         rules.append(hosts_rule)
     if use_fakeip:
@@ -197,7 +266,7 @@ def _dns(cfg: ClientConfig, learned: dict, geosite_tags: list[str], strategy: st
 
 def build(cfg: ClientConfig, password: str, *, active: str | None = None, learned: dict | None = None,
           rules: dict[str, Path] | None = None, strategy: str | None = None,
-          cache_path: str | None = None) -> dict:
+          cache_path: str | None = None, server_ips: list[str] | None = None) -> dict:
     """生成 sing-box 配置。
 
     active     当前协议（auto 时由内控制模块决定）
@@ -205,9 +274,11 @@ def build(cfg: ClientConfig, password: str, *, active: str | None = None, learne
     rules      可用的规则集文件：{标签: 路径}
     strategy   DNS 的 IPv4/IPv6 策略覆盖（自维持模块处理 604/606 时使用）
     cache_path fake-ip 映射的缓存文件路径（只在启用 fake-ip 时需要）
+    server_ips 代理服务器域名的解析结果（「服务器直连」规则用；调用方没解析时只有域名规则）
     """
     learned = learned or {}
     rules = rules or {}
+    server_ips = server_ips or []
     active = active if active in cfg.protocols else active_protocol(cfg)
     tun = cfg.proxy.traffic_mode == "tun"
 
@@ -239,8 +310,14 @@ def build(cfg: ClientConfig, password: str, *, active: str | None = None, learne
             route_rules.append({"inbound": f"probe-{name}", "action": "route",
                                 "outbound": "direct" if name == "direct" else tag_of[name]})
 
-    # ---- 路由：内部保留 → 白名单 → 黑名单 → 学到的名单 → 规则集 → 默认动作 ----
+    # ---- 路由：内部保留 → 服务器直连 → 加速器进程直连 → 白名单 → 黑名单 →
+    #           Steam → 学到的名单 → 规则集 → 默认动作 ----
     route_rules.append({"ip_is_private": True, "action": "route", "outbound": "direct"})
+
+    # 到代理服务器自身的连接直连：TUN 下 SSH / 管理流量不能绕进 hy2 隧道再回到服务器，
+    # 否则隧道一断就再也连不上机器（「ssh 不回环」）。
+    if server_rule := _server_direct_rule(cfg, server_ips):
+        route_rules.append(server_rule)
 
     # fake-ip 段的流量必须在「嗅探」之后按域名分流，不能被下面的 ip_cidr 规则当成普通 IP 匹配。
     # 放在 ip_is_private 之后、名单规则之前：此时 sniff 已经拿到域名，按域名走默认动作即可。
@@ -250,6 +327,11 @@ def build(cfg: ClientConfig, password: str, *, active: str | None = None, learne
             fake_nets.append(inet6_range)
         route_rules.append({"ip_cidr": fake_nets, "action": "sniff"})
 
+    # 加速器 / 其他代理的进程直连：tun 会接管全部流量，它们的隧道不能被卷进 norain。
+    # 排在显式名单之前：用户的 Steam / 代理白名单不该把加速器自己的连接再拉回隧道。
+    if process_rule := _process_direct_rule(cfg):
+        route_rules.append(process_rule)
+
     def add(entries: list[str], outbound: str) -> None:
         m = split_entries(entries)
         if m:
@@ -257,6 +339,9 @@ def build(cfg: ClientConfig, password: str, *, active: str | None = None, learne
 
     add(cfg.routing.proxy_domains, "proxy")
     add(cfg.routing.direct_domains, "direct")
+    if cfg.routing.steam_direct:
+        add(catalog.STEAM_PROXY, "proxy")     # 社区 / 聊天先命中，再走下面的直连组
+        add(catalog.STEAM_DIRECT, "direct")   # 商店 / 下载 / CDN
     add(learned.get("proxy") or [], "proxy")
     add(learned.get("direct") or [], "direct")
     if rules:
@@ -297,8 +382,12 @@ def context(cfg: ClientConfig, paths: Paths | None) -> dict:
         return {}
     from .routing import load_learned
     overrides = read_json(paths.selection) or {}
-    return {"active": active_protocol(cfg, paths), "learned": load_learned(paths).for_generator(),
-            "rules": rule_files(cfg, paths), "strategy": overrides.get("dns_strategy")}
+    ctx: dict = {"active": active_protocol(cfg, paths), "learned": load_learned(paths).for_generator(),
+                 "rules": rule_files(cfg, paths), "strategy": overrides.get("dns_strategy")}
+    if cfg.routing.server_direct:
+        # 域名服务器：把解析到的 IP 一起写进直连规则，SSH 这种没有 SNI 的连接才不会回环
+        ctx["server_ips"] = resolve_server_ips(cfg)
+    return ctx
 
 
 def render(cfg: ClientConfig, secret: Secret, paths: Paths | None = None) -> bytes:
