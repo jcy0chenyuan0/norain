@@ -15,7 +15,9 @@ pip install norain
 
 同一个包提供两个命令：`norain`（客户端）和 `norain-server`（服务端）。
 
-**当前版本为 0.2.6。** 必要档测试 257 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
+**当前版本为 0.2.7。** 必要档测试 257 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
+0.2.7 把 `[compat] direct_processes` 的进程放行从「只在 tun」改成 tun / mixed / system-proxy
+三种接管方式都生效，加速器自己的连接不再被 norain 的系统代理或 TUN 卷进去。
 0.2.6 是 **共存版**：`[compat]` 检测并放行本机其他代理 / 加速器（`norain compat`），
 Steam 商店 / 下载 / CDN 走国内直连、社区走代理，代理服务器地址直连让 SSH 不回环。
 设计见 [docs/decisions/0018](docs/decisions/0018-coexistence.md)。
@@ -73,7 +75,7 @@ norain server clash --import               # 直接写进本机配置，再 nora
 
 ```toml
 [compat]
-# tun 模式下这些进程的流量直连；进程名按任务管理器写，Windows 带 .exe
+# 所有接管方式下这些进程的流量直连（tun / mixed / system-proxy）；进程名按任务管理器写，Windows 带 .exe
 direct_processes = ["FlClash.exe", "FlClashCore.exe", "mihomo.exe", "v2rayN.exe"]
 detect = true          # norain start / check / compat 时检测冲突
 ```

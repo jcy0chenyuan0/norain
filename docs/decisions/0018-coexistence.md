@@ -32,7 +32,7 @@
 |---|---|
 | A. 检测到冲突就自动把 norain 改成 system-proxy（或自动关对方） | 否决。静默改变「流量到底走哪条路」比不兼容更难排查，而且双方的工具都会改系统设置，容易来回抢。 |
 | B. 只检测、不改路由 | 不够。加速器的隧道仍被 TUN 劫持，「连上但不加速」不会好。 |
-| C. 检测并说明冲突 + 放行对方的进程 | **采用**。只读检测给出事实和可执行的下一步；`[compat] direct_processes` 里的进程在 tun 模式下直连。 |
+| C. 检测并说明冲突 + 放行对方的进程 | **采用**。只读检测给出事实和可执行的下一步；`[compat] direct_processes` 里的进程在所有接管方式下直连（0.2.7 修订）。 |
 
 ### SSH 不回环
 
@@ -60,9 +60,10 @@ direct_processes = ["FlClash.exe", "FlClashCore.exe", ...]   # 默认值见 defa
 detect = true
 ```
 
-- 进程放行只生成在 `traffic_mode = "tun"` 时：mixed / system-proxy 由应用自己选择代理，
-  用户既然指定了 norain，再被进程规则悄悄改走直连是意外行为。配置里写了但模式不是 tun 时，
-  `warnings_of` 会明确提示「不生效」。
+- 进程放行在 tun / mixed / system-proxy 三种接管方式下都生成（0.2.7 修订）：加速器自己的
+  控制连接和隧道连接无论 norain 用哪种接管方式都不该再经过 norain；system-proxy 下它们本来
+  也会被系统代理送进来，形成两层代理。代价是：用户如果确实想让某个进程走 norain，要把它从
+  `direct_processes` 里删掉。
 - 生成的路由规则：`{"process_name": [...], "action": "route", "outbound": "direct"}`，位于
   私有地址直连之后、显式名单和 Steam 之前。放行的目的是让加速器自己的隧道活下来，不能被
   「代理服务器域名」或用户名单再拉回隧道。
@@ -118,4 +119,4 @@ detect = true
 - 真机上 `norain compat` 的检测结果（本机有潮汐加速 + FlClashHelperService 在跑）；
 - 生成的配置过真实 `sing-box 1.14.4 check`（含 `process_name`、Steam 域名、服务器直连）；
 - Steam 实际下载 / 社区打开的分流结果（需要 Steam 会话，未逐条实测）；
-- 进程匹配在 TUN 下的真实命中（需要加速器运行时观察 sing-box 日志）。
+- 进程匹配在 TUN / system-proxy 下的真实命中（需要加速器运行时观察 sing-box 日志）。

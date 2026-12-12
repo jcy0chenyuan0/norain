@@ -11,7 +11,7 @@ norain 的 ``fdfe:dcba:9876::1/126``、198.18.0.0/15 相同或重叠。两边同
 1. **报告冲突**（只读）：TUN 适配器与地址、其他代理进程、它们的本地监听端口、系统代理。
    不自动切换接管方式——那会让「我的流量到底走了哪条路」变得不可预测，静默改路由比不兼容
    更糟。``norain compat``、``norain start`` 和 ``norain check`` 都会显示结论。
-2. **说明进程放行**：``[compat] direct_processes`` 里的进程在 tun 模式下直连
+2. **说明进程放行**：``[compat] direct_processes`` 里的进程在所有接管方式下都直连
    （规则由 generate.py 生成），加速器自己的隧道不被 norain 劫持。
 
 所有探测都是只读的：psutil 列进程 / 端口 / 网卡，sysproxy 读注册表。读不到的数据标成
@@ -187,7 +187,7 @@ def detect(cfg: ClientConfig) -> dict:
         "enabled": bool(cfg.compat.detect),
         "traffic_mode": mode,
         "tun": {"interface": cfg.tun.interface_name, "addresses": list(cfg.tun.address)},
-        "bypass": {"configured": bypass, "applied": mode == "tun" and bool(bypass), "running": []},
+        "bypass": {"configured": bypass, "applied": bool(bypass), "running": []},
         "other_tun": [], "processes": [], "listeners": [], "system_proxy": None,
         "conflicts": [], "errors": [],
     }
@@ -310,7 +310,7 @@ def detect(cfg: ClientConfig) -> dict:
                 })
 
     if bypass and mode != "tun":
-        result["bypass"]["note"] = "direct_processes 只在 tun 模式下放行；当前模式不会生成进程规则"
+        result["bypass"]["note"] = f"direct_processes 在所有接管方式下都放行；当前 {mode} 模式同样生效"
     return result
 
 
@@ -336,7 +336,7 @@ def report_text(detected: dict) -> str:
         extra = f"；与 norain 的 TUN 地址重叠：{', '.join(item['same_address'])}" if item["same_address"] else ""
         lines.append(f"  TUN   {item['name']}（{', '.join(item['addresses']) or '无地址'}）{extra}")
     for item in processes:
-        mark = "已配置放行（tun 直连）" if item["bypassed"] else "未放行"
+        mark = "已配置放行（直连）" if item["bypassed"] else "未放行"
         lines.append(f"  进程  {item['name']}（PID {item['pid']}）—— {mark}")
     for item in endpoints:
         lines.append(f"  端口  {item['address']}:{item['port']}（{item['process']}）")

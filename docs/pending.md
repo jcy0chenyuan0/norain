@@ -55,8 +55,8 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 **加速器 / 其他代理兼容**
 
 - 新增 `[compat]` 段：`direct_processes`（默认放行本机潮汐加速 FlClash 系 + 常见 Clash /
-  v2ray 进程）、`detect`（默认 true）。tun 模式下这些进程的流量直连，加速器自己的隧道
-  不再被 norain 的 TUN 卷进去。
+  v2ray 进程）、`detect`（默认 true）。这些进程的流量直连（0.2.7 起三种接管方式都放行），
+  加速器自己的隧道不再被 norain 的 TUN 卷进去。
 - 新增 `norain compat`（只读，`--json`）：报告其他 TUN 适配器、TUN 地址冲突（两边默认值
   都取自 mihomo，`fdfe:dcba:9876::1/126` 会撞）、其他代理进程与监听端口、Windows 系统
   代理指向；每项冲突都带可执行的修复命令。
@@ -87,6 +87,19 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
   `sing-box 1.14.4 check` 通过。
 - 未验证：TUN 下进程匹配的真实命中、Steam 实际下载 / 社区分流、SSH 实际不再回环；
   两个 TUN 同时开仍然不能共存（只报告，不自动处理）。
+
+## 0.2.7（2026-12-12）：进程放行改为所有接管方式都生效
+
+用户要求：「默认放行本机潮汐加速的 FlClash 系进程，兼容性再改一下」。
+
+- 0.2.6 的 `[compat] direct_processes` 只在 `traffic_mode = "tun"` 时生成进程直连规则。
+  0.2.7 起 tun / mixed / system-proxy 三种接管方式都生成：加速器自己的控制连接和隧道连接
+  无论 norain 用哪种方式都不该再经过 norain；system-proxy 下它们本来也会被系统代理送进来，
+  形成两层代理。
+- 代价：用户如果确实想让某个进程走 norain，要把它从 `direct_processes` 里删掉。原来
+  「配置了但模式不是 tun，不生效」的 warning 一并去掉。
+- 测试：`tests/test_compat.py::test_process_rule_in_all_modes`、
+  `::test_bypass_applied_outside_tun`；必要档 257 项通过。
 
 ## 待办：2026-11-27 用户提出的两项（代码未动，回头做）
 

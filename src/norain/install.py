@@ -109,8 +109,8 @@ server_direct = true
 steam_direct = true
 
 [compat]
-# 其他代理 / 加速器的进程：tun 模式下它们的流量直连，避免被 norain 的 TUN 劫持。
-# 本机装的是潮汐加速（FlClash 内核）；换加速器后按任务管理器里的进程名改。
+# 其他代理 / 加速器的进程：所有接管方式下它们的流量直连，避免被 norain 的隧道或系统代理
+# 卷进来。本机装的是潮汐加速（FlClash 内核）；换加速器后按任务管理器里的进程名改。
 direct_processes = {others}
 # 启动和 norain check 时检测 TUN 地址 / 端口 / 系统代理冲突
 detect = true

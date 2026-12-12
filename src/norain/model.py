@@ -146,12 +146,13 @@ class Routing(_Strict):
 class Compat(_Strict):
     """与本机其他代理 / 加速器共存（2026-12-12，ADR 0018）。
 
-    tun 模式会接管全部流量，包括加速器连它自己服务器的那条连接：加速器于是能打开界面、
-    却加不了速。``direct_processes`` 里的进程改为直连，把加速器自己的隧道让出来；
+    norain 的 tun 会接管全部流量，包括加速器连它自己服务器的那条连接：加速器于是能打开
+    界面、却加不了速。``direct_processes`` 里的进程改为直连，把加速器自己的隧道让出来；
     ``detect`` 打开时，启动和 ``norain check`` 会报告 TUN 地址 / 端口 / 系统代理冲突。
 
-    只在 tun 模式下生成进程放行规则：mixed / system-proxy 由应用自己选择代理，
-    用户既然指定了 norain，就不该再被进程规则悄悄改走直连。
+    进程放行在 tun / mixed / system-proxy 三种接管方式下都生成：system-proxy 下这些进程
+    本来也会被系统代理送进 norain，造成两层代理；mixed 下同理。用户若确实想让某个进程走
+    norain，把它从 ``direct_processes`` 里删掉即可。
     """
     direct_processes: list[str] = Field(default_factory=lambda: list(defaults.OTHER_PROXY_PROCESSES))
     detect: bool = True
@@ -533,9 +534,6 @@ def warnings_of(cfg: ClientConfig) -> list[str]:
     if cfg.proxy.traffic_mode != "tun":
         out.append(f"traffic_mode = {cfg.proxy.traffic_mode}：只有使用本地代理的程序才走代理，不是全局接管；"
                    "DNS 分流只在 tun 模式下对全部程序生效")
-    if cfg.compat.direct_processes and cfg.proxy.traffic_mode != "tun":
-        out.append(f"compat.direct_processes 里的 {len(cfg.compat.direct_processes)} 个进程只在 tun 模式下放行；"
-                   f"现在是 {cfg.proxy.traffic_mode}，进程规则不生效")
     if not cfg.monitor.enabled:
         out.append("监控已关闭：自维持模块无法发现链路故障，也不会触发阻断")
     if os.name == "nt" and (cfg.proxy.password or cfg.proxy.credential_ref.startswith("file:")):

@@ -2,7 +2,7 @@
 
 三块内容各自验证：
   1. 检测：只读地认出别的 TUN、它的地址冲突、加速器进程、本地端口、系统代理；
-  2. 生成：进程直连（只在 tun）、服务器直连（SSH 不回环）、Steam 直连 / 社区代理的
+  2. 生成：进程直连（所有接管方式）、服务器直连（SSH 不回环）、Steam 直连 / 社区代理的
      路由与 DNS 成对出现；
   3. 配置：进程名的清理与校验、detect 开关。
 
@@ -124,13 +124,13 @@ def test_detection_disabled_does_not_probe(cfg, monkeypatch):
     assert "检测已关闭" in compat.report_text(detected)
 
 
-def test_bypass_note_outside_tun(cfg, monkeypatch):
+def test_bypass_applied_outside_tun(cfg, monkeypatch):
     cfg = cfg.model_copy(deep=True)
-    cfg.proxy.traffic_mode = "mixed"
+    cfg.proxy.traffic_mode = "system-proxy"
     _patch(monkeypatch, interfaces=[])
     detected = compat.detect(cfg)
-    assert detected["bypass"]["applied"] is False
-    assert "只在 tun 模式下放行" in detected["bypass"]["note"]
+    assert detected["bypass"]["applied"] is True
+    assert "同样生效" in detected["bypass"]["note"]
 
 
 def test_other_tun_outside_tun_mode_is_only_info(cfg, monkeypatch):
@@ -192,15 +192,14 @@ def test_server_direct_can_be_disabled(cfg):
     assert not any(item.get("ip_cidr") == ["47.89.152.13"] for item in rules)
 
 
-def test_process_rule_only_in_tun(cfg):
-    tun_rules = generate.build(cfg, "pw")["route"]["rules"]
-    process = next(item for item in tun_rules if "process_name" in item)
-    assert process == {"process_name": ["FlClash.exe", "FlClashCore.exe"],
-                       "action": "route", "outbound": "direct"}
-
-    cfg = cfg.model_copy(deep=True)
-    cfg.proxy.traffic_mode = "mixed"
-    assert not any("process_name" in item for item in generate.build(cfg, "pw")["route"]["rules"])
+def test_process_rule_in_all_modes(cfg):
+    for mode in ("tun", "mixed", "system-proxy"):
+        cfg_mode = cfg.model_copy(deep=True)
+        cfg_mode.proxy.traffic_mode = mode
+        rules = generate.build(cfg_mode, "pw")["route"]["rules"]
+        process = next(item for item in rules if "process_name" in item)
+        assert process == {"process_name": ["FlClash.exe", "FlClashCore.exe"],
+                           "action": "route", "outbound": "direct"}, mode
 
 
 def test_steam_routes_and_dns_are_paired(cfg):

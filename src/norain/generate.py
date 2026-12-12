@@ -141,9 +141,7 @@ def _server_direct_rule(cfg: ClientConfig, server_ips: list[str]) -> dict | None
 
 
 def _process_direct_rule(cfg: ClientConfig) -> dict | None:
-    """加速器 / 其他代理进程直连（只在 tun 模式下生成，见 model.Compat）。"""
-    if cfg.proxy.traffic_mode != "tun":
-        return None
+    """加速器 / 其他代理进程直连（所有接管方式都生成，见 model.Compat）。"""
     names = [n for n in cfg.compat.direct_processes if n.strip()]
     if not names:
         return None
@@ -327,8 +325,9 @@ def build(cfg: ClientConfig, password: str, *, active: str | None = None, learne
             fake_nets.append(inet6_range)
         route_rules.append({"ip_cidr": fake_nets, "action": "sniff"})
 
-    # 加速器 / 其他代理的进程直连：tun 会接管全部流量，它们的隧道不能被卷进 norain。
-    # 排在显式名单之前：用户的 Steam / 代理白名单不该把加速器自己的连接再拉回隧道。
+    # 加速器 / 其他代理的进程直连：无论 norain 用 tun / mixed / system-proxy，它们自己的
+    # 控制与隧道连接都不该再走 norain（否则双层代理或隧道被劫持）。
+    # 排在显式名单之前：用户的 Steam / 代理白名单不该把加速器自己的连接再拉回 norain。
     if process_rule := _process_direct_rule(cfg):
         route_rules.append(process_rule)
 
