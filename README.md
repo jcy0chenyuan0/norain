@@ -15,7 +15,7 @@ pip install norain
 
 同一个包提供两个命令：`norain`（客户端）和 `norain-server`（服务端）。
 
-**当前版本为 0.2.9b1（beta）。** 必要档测试 327 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
+**当前版本为 0.2.9b2（beta）。** 必要档测试 327 项（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）；0.2.9b2 只改 VPN 模板并跑了 `tests/test_vpn.py`（18 项通过），未重跑全量。
 0.2.8 是**可选功能：系统 VPN**——服务端 `[vpn]` 段（默认关闭）让手机 / 电脑的系统 VPN 客户端
 直接连（L2TP/IPSec PSK、PPTP，用户名 + 密码），命令 `norain-server vpn prepare|apply|down|status|show`；
 不启用时对系统零改动。设计见 [docs/decisions/0019](docs/decisions/0019-vpn.md)。

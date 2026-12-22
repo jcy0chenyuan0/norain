@@ -112,6 +112,9 @@ def render(cfg: ServerConfig, server_password: str) -> dict[str, str]:
             "    protostack=netkey",
             "    uniqueids=no",
             "    plutodebug=none",
+            # libreswan 4.14+（含 5.x）默认 ikev1-policy=drop，会把 IKEv1 连接拒之门外；
+            # 手机 / 电脑的 L2TP 客户端只用 IKEv1，必须显式 accept 才能加载 conn（2026-12-22 修复）。
+            "    ikev1-policy=accept",
             "",
             "conn l2tp-psk",
             "    authby=secret",

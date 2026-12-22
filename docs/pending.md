@@ -21,7 +21,7 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 | install / update / uninstall、systemd 注册、profile.d | 部署更新    | 已写  | 未验证                                            |
 | Windows：路径、计划任务自启、setx、netsh                      | 部署更新    | 已写  | 未验证；用户已确认保留（ADR 0001 修订）                       |
 | Clash / mihomo 订阅（`[subscription]`、`export`、`sub`）  | 新增（ADR 0017） | 已写 | 2026-12-05 用真实 mihomo v1.19.34 实测：配置检查通过、hy2 与 trojan 各真连一次、HTTPS 用 Let's Encrypt 证书从外网拉取 200；老 Clash Premium 未验证 |
-| 系统 VPN（PPTP / L2TP，可选；`[vpn]`、`norain-server vpn prepare/apply/down/status/show`） | 新增（ADR 0019） | 已写 | L2TP/IPsec 实测通（abyssrain ↔ hy 两台服务器互拨，经隧道出口是服务器 IP）；PPTP 本机回环验证通过（MSCHAPv2 + MPPE 128 + IPCP 分配 10.91.0.2），公网端到端未验证（云安全组挡 TCP 1723 + GRE 协议 47）；真实手机客户端未验证；`norain-server vpn prepare/apply/show/status` 与 start/stop 由 norain-server 管理，已实测 |
+| 系统 VPN（PPTP / L2TP，可选；`[vpn]`、`norain-server vpn prepare/apply/down/status/show`） | 新增（ADR 0019） | 已写 | L2TP/IPsec 实测通（abyssrain ↔ hy 两台服务器互拨，经隧道出口是服务器 IP）；PPTP 本机回环验证通过（MSCHAPv2 + MPPE 128 + IPCP 分配 10.91.0.2），公网端到端未验证（云安全组挡 TCP 1723 + GRE 协议 47）；真实手机客户端未验证；`norain-server vpn prepare/apply/show/status` 与 start/stop 由 norain-server 管理，已实测；**2026-12-22 修复 libreswan 4.14+ 默认 `ikev1-policy=drop` 导致 L2TP 连接不加载**（模板加 `ikev1-policy=accept`；已在 43.111.107.83 与测试服务器热补丁并重 apply，`l2tp-psk` conn 已加载，真实 L2TP 拨号未重测） |
 | P2P 虚拟组网服务端（Mesh LAN，可选；`[mesh]`、`[[mesh.rooms]]`、`norain-server mesh status`） | 新增（ADR 0020） | 已写 | 2026-12-22 pytest（`tests/test_mesh_server.py` 11 项）用真实 UDP 服务端验证：房间/鉴权/JOIN/HEARTBEAT/LOOKUP/PUNCH_NOTIFY/RELAY_OPEN/中继转发与令牌桶限速/HTTPS 回源（订阅监听挂载）/状态与防火墙端口；真实公网 NAT 环境与真实客户端未验证 |
 
 ## 客户端

@@ -121,6 +121,7 @@ def test_render_l2tp_and_pptp(server):
     files = vpn.render(cfg, PASSWORD)
     ipsec = files[vpn.IPSEC_CONF]
     assert "ikev2=never" in ipsec and "encapsulation=yes" in ipsec
+    assert "ikev1-policy=accept" in ipsec          # libreswan 4.14+ 默认 drop，必须显式 accept
     assert "leftprotoport=17/1701" in ipsec and "conn l2tp-psk" in ipsec
     assert "test-psk-12345678" in files[vpn.IPSEC_SECRETS]
     chap = files[vpn.PPP_CHAP]
