@@ -296,9 +296,14 @@ def build(cfg: ClientConfig, password: str, *, active: str | None = None, learne
         mixed["set_system_proxy"] = True
     inbounds = [mixed]
     if tun:
-        inbounds.append({"type": "tun", "tag": "tun-in", "interface_name": cfg.tun.interface_name,
-                         "address": list(cfg.tun.address), "mtu": cfg.tun.mtu,
-                         "auto_route": True, "strict_route": cfg.tun.strict_route})
+        tun_inbound = {"type": "tun", "tag": "tun-in", "interface_name": cfg.tun.interface_name,
+                       "address": list(cfg.tun.address), "mtu": cfg.tun.mtu,
+                       "auto_route": True, "strict_route": cfg.tun.strict_route}
+        if cfg.mesh.enabled:
+            # 组网（Mesh LAN）的虚拟网段不归 sing-box 管：proxy 与组网并行（ADR 0020 / 设计 2.2 A+）。
+            # mesh 关闭时生成的配置与原来逐字节一致。
+            tun_inbound["route_exclude_address"] = [cfg.mesh.virtual_subnet]
+        inbounds.append(tun_inbound)
     route_rules: list[dict] = [{"action": "sniff"}]
     if tun:
         route_rules.append({"protocol": "dns", "action": "hijack-dns"})

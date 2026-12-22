@@ -147,3 +147,23 @@ directory = ""
 level = "info"                # 分流学习依赖 sing-box 的 info 级别日志，调高后学习会失效
 max_size_mb = 20
 retain_files = 5
+
+# 可选：P2P 虚拟组网（Mesh LAN，ADR 0020）。默认关闭；虚拟网段 10.66.0.0/24 只走组网，其余流量仍走代理。
+# 先在服务端 server.toml 的 [[mesh.rooms]] 配好房间，再把房间 id 和房间密钥填到这里。
+# 非 TUN（forward）模式：访客运行 norain mesh share <主机端口> 后，在《我的世界》填打印出的
+# 127.0.0.1:本地端口；主机照常「对局域网开放」。TUN 模式（管理员 + wintun.dll）下虚拟 IP 直接可用。
+# 房间 id 可用 openssl rand -hex 16 生成；房间密钥文件内容任意，例如 openssl rand -hex 32 > mesh-room.key。
+# [mesh]
+# enabled = true
+# room = "<32 位十六进制房间 id>"
+# room_key_ref = "file:/path/to/mesh-room.key"   # 或 env:<变量名>；与服务端 key_ref 指向同一份材料
+# server = ""                     # 留空用 proxy.server
+# port = 8445                     # 服务端 [mesh] port（UDP）
+# virtual_ip = ""                 # 房主可写 10.66.0.1；留空由服务器分配
+# mode = "auto"                   # auto：管理员 + wintun.dll → TUN，否则 forward；也可写 tun / forward
+# bind_interface = ""             # 可选：组网 UDP 绑定的物理网卡名或本机 IP（防止被代理 TUN 抓走）
+# https_fallback = ""             # 可选：https://域名:端口/<订阅 token>/mesh（UDP 信令不通时回源）
+# [[mesh.forwards]]               # 非 TUN 模式：本地 127.0.0.1:local_port → 对端 peer:port
+# local_port = 25566
+# peer = "10.66.0.1"
+# port = 54321

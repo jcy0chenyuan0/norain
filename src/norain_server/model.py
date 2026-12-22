@@ -95,6 +95,68 @@ class Subscription(_Strict):
         return value
 
 
+class MeshRoom(_Strict):
+    """一个房间：id 是 32 位十六进制随机串（不可枚举），key_ref 指向房间密钥（file:/env:）。"""
+    id: str = ""
+    key_ref: str = ""
+    max_peers: int = Field(8, ge=2, le=64)
+    relay: bool = True
+    relay_kbps: int = Field(2048, ge=64, le=1000000)
+
+    @field_validator("id")
+    @classmethod
+    def _id(cls, v: str) -> str:
+        text = v.strip().lower()
+        if len(text) != 32 or any(ch not in "0123456789abcdef" for ch in text):
+            raise ValueError("房间 id 必须是 32 位十六进制（例如用 norain mesh room-id 生成）")
+        return text
+
+    @field_validator("key_ref")
+    @classmethod
+    def _key_ref(cls, v: str) -> str:
+        text = v.strip()
+        if not text.startswith(("file:", "env:")):
+            raise ValueError("房间密钥必须用 file:<路径> 或 env:<变量名> 引用（不要明文写进 TOML）")
+        return text
+
+
+class Mesh(_Strict):
+    """P2P 虚拟组网（Mesh LAN）服务端——可选功能，默认关闭。设计见 ADR 0020。
+
+    单个 UDP 端口同时承载信令、打洞协调和中继；HTTPS 回源通道复用 [subscription] 的监听。
+    """
+    enabled: bool = False
+    listen: str = "::"
+    port: int = Field(8445, ge=1, le=65535)
+    virtual_subnet: str = "10.66.0.0/24"       # 虚拟网段；客户端 [mesh] virtual_subnet 必须与它一致
+    heartbeat_timeout_seconds: float = Field(180, ge=30, le=3600)
+    max_peers_per_room: int = Field(8, ge=2, le=64)
+    relay_enabled: bool = True
+    relay_kbps_per_pair: int = Field(2048, ge=64, le=1000000)
+    relay_kbps_per_room: int = Field(8192, ge=64, le=1000000)
+    rooms: list[MeshRoom] = Field(default_factory=list)
+
+    @field_validator("listen")
+    @classmethod
+    def _listen_is_ip(cls, v: str) -> str:
+        try:
+            ipaddress.ip_address(v)
+        except ValueError:
+            raise ValueError("必须是 IP 地址，例如 :: 或 0.0.0.0") from None
+        return v
+
+    @field_validator("virtual_subnet")
+    @classmethod
+    def _subnet(cls, v: str) -> str:
+        try:
+            network = ipaddress.IPv4Network(v.strip(), strict=False)
+        except ValueError:
+            raise ValueError("必须是 IPv4 网段，例如 10.66.0.0/24") from None
+        if network.prefixlen != 24:
+            raise ValueError("虚拟网段必须是 /24（房主占 .1，客户端 .2-.254）")
+        return str(network)
+
+
 class Auth(_Strict):
     credential_ref: str = ""
     password: str = ""
@@ -220,6 +282,7 @@ class ServerConfig(_Strict):
     tls: Tls = Tls()
     subscription: Subscription = Subscription()
     vpn: Vpn = Vpn()
+    mesh: Mesh = Mesh()
     routing: Routing = Routing()
     service: Service = Service()
     logging: Logging = Logging()
@@ -374,6 +437,20 @@ def _cross_checks(cfg: ServerConfig) -> list[FieldError]:
                 errs.append(FieldError(f"vpn.users[{index}].password",
                                        "password 和 password_ref 必须且只能设置一个"))
 
+    mesh = cfg.mesh
+    if mesh.enabled:
+        if not mesh.rooms:
+            errs.append(FieldError("mesh.rooms", "启用 mesh 时至少要配置一个 [[mesh.rooms]] 房间"))
+        ids = [room.id for room in mesh.rooms]
+        if len(set(ids)) != len(ids):
+            errs.append(FieldError("mesh.rooms", "房间 id 不能重复"))
+        if p.hysteria2.enabled and mesh.port == p.hysteria2.port:
+            errs.append(FieldError("mesh.port", "与 hysteria2 端口相同（同为 UDP）"))
+        for index, room in enumerate(mesh.rooms):
+            if room.max_peers > mesh.max_peers_per_room:
+                errs.append(FieldError(f"mesh.rooms[{index}].max_peers",
+                                       f"不能超过 mesh.max_peers_per_room（{mesh.max_peers_per_room}）"))
+
     warp = cfg.routing.warp
     if warp is not None:
         host, _, port = warp.address.rpartition(":")
@@ -422,6 +499,10 @@ def load_config(path: Path, env=None) -> ServerConfig:
             not cfg.subscription.tls or cfg.subscription.public_url.startswith("http://")):
         cfg._config_warnings.append(  # noqa: SLF001 与 migrate.attach_warnings 同一个字段
             "订阅是明文 HTTP：URL 里的 token 就是访问密码，只在受信网络或 HTTPS 反向代理后使用")
+    if cfg.mesh.enabled and not cfg.subscription.enabled:
+        cfg._config_warnings.append(  # noqa: SLF001
+            "mesh 已启用但 [subscription] 未启用：HTTPS 回源通道（/<token>/mesh/…）不可用，"
+            "客户端只能用 UDP 信令")
     if not cfg.auth.password and not cfg.auth.credential_ref and not env.get("NORAIN_PASSWORD"):
         errors.append(FieldError("auth.credential_ref", "不能为空（使用 file:<路径>、env:<变量名> 或 NORAIN_PASSWORD）"))
     errors += _cross_checks(cfg)

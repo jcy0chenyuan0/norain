@@ -75,6 +75,29 @@ private_key = "/etc/norain-server/tls/privkey.pem"
 # name = "myphone"
 # password_ref = "file:/etc/norain-server/secrets/vpn-myphone"
 
+# 可选：P2P 虚拟组网（Mesh LAN）服务端，ADR 0020。默认关闭。
+# 一个 UDP 端口同时跑信令、打洞协调和中继；HTTPS 回源复用 [subscription] 的监听
+# （/<token>/mesh/<room_id>/rpc 与 /events；未启用订阅时只能用 UDP 信令）。
+# 每个房间用 id（32 位十六进制随机串）+ 房间密钥（file:/env: 引用）鉴权，客户端 [mesh] 填同一份。
+# 中继只在直连打洞失败时用，按令牌桶限速；直连成功后服务器只收到 60 秒级心跳。
+# 房间 id 可用 openssl rand -hex 16 生成；密钥文件例如 openssl rand -hex 32 > mesh-room.key（chmod 600）。
+# [mesh]
+# enabled = true
+# listen = "::"
+# port = 8445
+# virtual_subnet = "10.66.0.0/24"
+# heartbeat_timeout_seconds = 180
+# max_peers_per_room = 8
+# relay_enabled = true
+# relay_kbps_per_pair = 2048
+# relay_kbps_per_room = 8192
+# [[mesh.rooms]]
+# id = "<32 位十六进制房间 id>"
+# key_ref = "file:/etc/norain-server/secrets/mesh-mc"
+# max_peers = 4
+# relay = true
+# relay_kbps = 2048
+
 [service]
 check_interval_seconds = 30   # 健康检查间隔
 restart_limit = 3             # sing-box 连续重启上限

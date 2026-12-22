@@ -16,15 +16,17 @@ import base64
 import hmac
 import http.server
 import ipaddress
+import json
 import re
 import secrets
 import socket
 import ssl
 import threading
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote
 
 from norain_core import atomic
+from norain_core import mesh_protocol as mp
 from norain_core.errors import BIZ_CONFIG, EXIT_CONFIG, EXIT_EXTERNAL, EXIT_USAGE, NorainError
 from norain_core.supervisor import check_ports_free
 
@@ -303,7 +305,7 @@ def route(paths: Paths, target: str) -> tuple[int, str, str]:
     return 200, "text/yaml; charset=utf-8", body
 
 
-def _handler(paths: Paths, logger=None):
+def _handler(paths: Paths, logger=None, mesh=None):
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "norain"
@@ -313,19 +315,7 @@ def _handler(paths: Paths, logger=None):
             """不写 stderr：默认实现会把含 token 的路径打到日志里。"""
             return
 
-        def do_GET(self):  # noqa: N802 标准库的命名
-            try:
-                status, content_type, body = route(paths, self.path)
-            except NorainError as e:
-                # 配置损坏之类：给客户端一句人话，具体原因进日志
-                status, content_type, body = 500, "text/plain; charset=utf-8", e.message + "\n"
-                if logger:
-                    logger.error("subscription.failed", reason=e.message)
-            except Exception as e:  # noqa: BLE001 请求线程里的异常不能打崩进程
-                status, content_type, body = 500, "text/plain; charset=utf-8", "内部错误\n"
-                if logger:
-                    logger.error("subscription.error", error=type(e).__name__)
-            data = body.encode("utf-8")
+        def _respond(self, status: int, content_type: str, data: bytes) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
@@ -333,6 +323,79 @@ def _handler(paths: Paths, logger=None):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(data)
+
+        def _mesh(self):
+            """`/<token>/mesh/<room_id>/<rpc|events>` 的 HTTPS 回源（设计 3.6 节）。"""
+            path, _, query = self.path.partition("?")
+            parts = [unquote(p) for p in path.split("/") if p]
+            if len(parts) != 4 or parts[1] != "mesh":
+                return None
+            given, room_id, leaf = parts[0], parts[2], parts[3]
+            expected = ensure_token(paths)
+            if not hmac.compare_digest(given.encode("utf-8", "replace"), expected.encode("ascii")):
+                return 404, "text/plain; charset=utf-8", b"not found\n"
+            if mesh is None:
+                return 503, "text/plain; charset=utf-8", b"mesh disabled\n"
+            if leaf == "rpc" and self.command == "POST":
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    length = -1
+                if length < 0 or length > mp.MAX_SIGNALING + mp.SIG_LEN:
+                    return 413, "text/plain; charset=utf-8", b"bad length\n"
+                data = self.rfile.read(length) if length else b""
+                reply = mesh.http_rpc(room_id, data, source_ip=self.client_address[0])
+                if reply is None:
+                    return 400, "text/plain; charset=utf-8", b"bad message\n"
+                return 200, "application/octet-stream", reply
+            if leaf == "events" and self.command == "GET":
+                query_map = parse_qs(query)
+                node_id = (query_map.get("node") or [""])[0]
+                since_raw = (query_map.get("since") or [None])[0]
+                wait_raw = (query_map.get("wait") or ["25"])[0]
+                try:
+                    since = int(since_raw) if since_raw not in (None, "") else None
+                    wait = float(wait_raw)
+                except ValueError:
+                    return 400, "text/plain; charset=utf-8", b"bad query\n"
+                result = mesh.http_events(room_id, node_id, since, wait)
+                if result is None:
+                    return 404, "text/plain; charset=utf-8", b"no such room\n"
+                return (200, "application/json; charset=utf-8",
+                        json.dumps(result).encode("utf-8"))
+            return 404, "text/plain; charset=utf-8", b"not found\n"
+
+        def do_GET(self):  # noqa: N802 标准库的命名
+            handled = self._mesh()
+            if handled is not None:
+                self._respond(*handled)
+                return
+            try:
+                status, content_type, body = route(paths, self.path)
+                data = body.encode("utf-8")
+            except NorainError as e:
+                # 配置损坏之类：给客户端一句人话，具体原因进日志
+                status, content_type, data = (500, "text/plain; charset=utf-8",
+                                              (e.message + "\n").encode("utf-8"))
+                if logger:
+                    logger.error("subscription.failed", reason=e.message)
+            except Exception as e:  # noqa: BLE001 请求线程里的异常不能打崩进程
+                status, content_type, data = (500, "text/plain; charset=utf-8",
+                                              "内部错误\n".encode("utf-8"))
+                if logger:
+                    logger.error("subscription.error", error=type(e).__name__)
+            self._respond(status, content_type, data)
+
+        def do_POST(self):  # noqa: N802 标准库的命名
+            try:
+                handled = self._mesh()
+            except Exception as e:  # noqa: BLE001
+                if logger:
+                    logger.error("subscription.error", error=type(e).__name__)
+                handled = (500, "text/plain; charset=utf-8", "内部错误\n".encode("utf-8"))
+            if handled is None:
+                handled = (404, "text/plain; charset=utf-8", b"not found\n")
+            self._respond(*handled)
 
     return Handler
 
@@ -359,8 +422,9 @@ class _HTTPServer(http.server.ThreadingHTTPServer):
 class Server:
     """守护进程内的订阅服务。start() 会真正绑定端口，绑定失败直接抛 NorainError。"""
 
-    def __init__(self, paths: Paths, cfg: ServerConfig, *, logger=None) -> None:
+    def __init__(self, paths: Paths, cfg: ServerConfig, *, logger=None, mesh=None) -> None:
         self.paths, self.cfg, self.log = paths, cfg, logger
+        self.mesh = mesh
         self._httpd: http.server.ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self.port: int | None = None
@@ -377,7 +441,7 @@ class Server:
         ensure_token(self.paths)
         # 先按统一规则报端口问题，再真正绑定；两者之间被抢占时由下面的 OSError 兜底
         check_ports_free([(sub.listen, "tcp", sub.port)])
-        handler = _handler(self.paths, self.log)
+        handler = _handler(self.paths, self.log, self.mesh)
         family = socket.AF_INET6 if ":" in sub.listen else socket.AF_INET
         try:
             httpd = _HTTPServer((sub.listen, sub.port), handler, family=family)

@@ -1,8 +1,8 @@
 # norain mesh —— P2P 虚拟组网（Mesh LAN）设计文档
 
 - 日期：2026-12-21
-- 状态：**已确认**（2026-12-21，方案 A+ / 先 F 后 A+ / UDP + HTTPS 回源；ADR 见
-  [0020](../decisions/0020-mesh-lan.md)）
+- 状态：**已确认、0.2.9 实现**（2026-12-21 方案 A+ / 先 F 后 A+ / UDP + HTTPS 回源；
+  实现记录见第 15 节；ADR 见 [0020](../decisions/0020-mesh-lan.md)）
 - 目标：给 norain 客户端加一个 `mesh` 模块，用于《我的世界》Java 版局域网联机；公网服务器
   （`norain-server`）只做信令 / 协调 / 中继兜底，组网成功后走 UDP P2P 直连。
 - 关联：ADR 0001（平台矩阵）、0011（阻断）、0012（服务端监督）、0017（订阅）、0018（共存）、
@@ -562,3 +562,65 @@ proto = "tcp"
 - `wintun.dll` 随安装包分发（许可证与架构）还是首次使用时下载。
 - 服务器 `[[mesh.rooms]]` 的房间密钥用 `file:`/`env:` 引用（不进 TOML 明文）。
 - 真实 NAT 环境（尤其对称 NAT / CGNAT）下的打洞成功率与进中继耗时。
+
+## 15. 实现记录（0.2.9）
+
+代码落地位置：
+
+- 共享：`src/norain_core/mesh_protocol.py`（帧/信令/PUNCH/中继包装/端点/ID）、
+  `src/norain_core/mesh_crypto.py`（X25519/HKDF/AES-256-GCM/房间密钥派生）。
+- 客户端：`src/norain/mesh/{service, crypto, cache, identity, transport, http, stream, forward, tun}.py`；
+  配置 `[mesh]` 在 `src/norain/model.py`；运行时线程随 `control.py` 内控制启停（含 reload 重建）、
+  进 `norain status`；CLI `norain mesh status|peers|share|ping|cache|id|test`。
+- 服务端：`src/norain_server/mesh.py`（UDP 信令/打洞协调/中继/限速/HTTPS 回源状态）、
+  `subscription.py` 增加 `/<token>/mesh/<room_id>/rpc|events` 路由与 `server_ip` 透传、
+  `model.py` `[mesh]`/`[[mesh.rooms]]`、`runner.py` 启停与防火墙端口、`cli.py mesh status`。
+- 测试：`tests/test_mesh_protocol.py`、`test_mesh_server.py`、`test_mesh_client.py`、
+  `test_mesh_forward.py`、`test_mesh_controller.py`、`test_mesh_tun.py`。
+
+与设计稿相比的实现细节 / 调整（均不改变协议安全性质）：
+
+1. **HTTPS 回源路径带房间 id**：`/<token>/mesh/<room_id>/rpc`（POST，请求/响应是同一套
+   房间密钥 AEAD 信封的二进制）与 `/<token>/mesh/<room_id>/events?node=&since=&wait=`（GET
+   长轮询，JSON，`events` 是 base64 编码的信令包）。`/<token>/mesh/rpc` 这种不带房间 id 的
+   形式没有实现（一个 token 下可配多个房间）。
+2. **HTTPS 回源时的公网映射**：服务器看不到 UDP 源端口，因此 JOIN_OK / LOOKUP 回复里带
+   `observed_ip`（HTTPS 源 IP）；客户端用 `observed_ip:本地UDP端口` 组成 `candidates` 上报
+   （LOOKUP），服务器随 peer 列表（`eps`）分发给对端；另外入站 UDP 包本身也会触发对端把
+   观察到的地址合并进候选（peer-reflexive 的雏形）。客户端仍每 60 秒用 UDP 发
+   `ENDPOINT_PROBE`，通了就切回 UDP 信令。
+3. **peer 列表主动推送**：JOIN / 端点或候选变化 / peer 下线时，服务器把一份
+   `HEARTBEAT_OK{version, peers}`（每个接收者都排除它自己）通过 UDP 推给各在线 peer，
+   同时进 HTTP 事件队列——否则新加入的 peer 最坏要等一个 60 秒心跳才会被对端发现。
+4. **握手幂等**：应答方的临时密钥由 `HKDF(static_private, salt=session_id,
+   info=".../responder-eph"+发起方eph)` 确定性派生，发起方重传 HELLO 用同一 eph；
+   重复 HELLO 得到同一 ACK / 同一会话密钥，不会出现重传后双方密钥不一致。
+5. **缓存多了 `local_port`**：冷启动绑定上次的本地 UDP 端口，否则缓存里的公网端点必然失效；
+   端口被占时退回随机端口。缓存仍按第 5 节加密、作用域过滤与端点 TTL 规则处理。
+6. **中继路径判定**：客户端发给服务器的是 12 字节令牌包装；服务器给对端只发内层端到端帧。
+   对端把「从服务器地址收到的合法端到端帧」当成中继路径，其余地址当直连。同一对 peer 的活动
+   令牌会被复用（双方几乎同时 RELAY_OPEN 也不翻倍）；RELAY_CLOSE 按 peer 对清理双向令牌。
+   直连掉线时若已有会话，切中继复用旧会话（不重新握手）；中继期间后台每 120 秒重打直连，
+   成功后升级回直连并 RELAY_CLOSE。
+7. **TUN（阶段 3，A+）**：
+   - Windows：Wintun（`wintun.dll`，ctypes 调用 WintunCreateAdapter/OpenAdapter、
+     StartSession、收到包/发包、读等待事件）。dll 查找顺序：`NORAIN_WINTUN` →
+     `<state>/mesh/wintun.dll` → 包目录。用 `netsh interface ipv4 set address … static <vip>
+     255.255.255.0` 和 `set subinterface … mtu=1280` 配地址与 MTU，停止时 delete address。
+   - Linux：`/dev/net/tun`（TUNSETIFF，IFF_TUN|IFF_NO_PI），`ip link set … mtu 1280 up` +
+     `ip addr replace <vip>/24 dev …`，停止时 `ip link del`。
+   - 两边都只产生 `10.66.0.0/24` 的直连路由；不装默认路由；sing-box TUN 在 mesh 启用时自动带
+     `route_exclude_address: ["10.66.0.0/24"]`（mesh 关闭时生成结果不变）。
+   - MTU 1280；出方向 `clamp_tcp_mss` 把 IPv4 TCP SYN 的 MSS 选项压到 ≤1240 并重算 TCP 校验和；
+     入方向只接受 `src == 对端虚拟IP && dst == 自己虚拟IP` 的 IPv4 包。
+   - TUN 模式下若 `[mesh] bind_interface` 为空，自动探测去服务器的物理网卡并绑定组网 UDP
+     （Windows IP_UNICAST_IF 接口索引；Linux SO_BINDTODEVICE 网卡名）；探测/绑定失败会告警并
+     退回未绑定（此时可能被代理 TUN 抓走，需要手工配 `bind_interface`）。
+   - `mode = "auto"`：前提不满足（非管理员 / 没有 wintun.dll / 没有 /dev/net/tun）时走 forward，
+     状态里记录原因；`mode = "tun"` 在启动时直接报出具体原因。
+
+**验证边界（0.2.9）**：pytest 覆盖了协议/握手/缓存、服务端（真实 UDP socket）、客户端运行时
+（真实 UDP 环回 + 真实服务端）、非 TUN 转发器（真实 TCP + 模拟 20% 丢包重传）、守护进程与 CLI、
+假 TUN 设备下的 IPv4 收发/MSS/入站校验、平台前提与物理网卡探测。**未验证**：真实 Windows
+Wintun 设备、真实 Linux TUN 设备、真实跨公网 NAT 打洞成功率、真实《我的世界》客户端联机；
+这些需要管理员权限和真实网络，按约定没有在本机执行。

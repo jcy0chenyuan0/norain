@@ -21,9 +21,8 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 | install / update / uninstall、systemd 注册、profile.d | 部署更新    | 已写  | 未验证                                            |
 | Windows：路径、计划任务自启、setx、netsh                      | 部署更新    | 已写  | 未验证；用户已确认保留（ADR 0001 修订）                       |
 | Clash / mihomo 订阅（`[subscription]`、`export`、`sub`）  | 新增（ADR 0017） | 已写 | 2026-12-05 用真实 mihomo v1.19.34 实测：配置检查通过、hy2 与 trojan 各真连一次、HTTPS 用 Let's Encrypt 证书从外网拉取 200；老 Clash Premium 未验证 |
-| 系统 VPN（PPTP / L2TP，可选；[vpn]、
-pn prepare/apply/down/status/show） | 新增（ADR 0019） | 已写 | L2TP/IPsec 实测通（abyssrain ↔ hy 两台服务器互拨，经隧道出口是服务器 IP）；PPTP 本机回环验证通过（MSCHAPv2 + MPPE 128 + IPCP 分配 10.91.0.2），公网端到端未验证（云安全组挡 TCP 1723 + GRE 协议 47）；真实手机客户端未验证；
-pn prepare/apply/show/status 与 start/stop 由 norain-server 管理，已实测 |
+| 系统 VPN（PPTP / L2TP，可选；`[vpn]`、`norain-server vpn prepare/apply/down/status/show`） | 新增（ADR 0019） | 已写 | L2TP/IPsec 实测通（abyssrain ↔ hy 两台服务器互拨，经隧道出口是服务器 IP）；PPTP 本机回环验证通过（MSCHAPv2 + MPPE 128 + IPCP 分配 10.91.0.2），公网端到端未验证（云安全组挡 TCP 1723 + GRE 协议 47）；真实手机客户端未验证；`norain-server vpn prepare/apply/show/status` 与 start/stop 由 norain-server 管理，已实测 |
+| P2P 虚拟组网服务端（Mesh LAN，可选；`[mesh]`、`[[mesh.rooms]]`、`norain-server mesh status`） | 新增（ADR 0020） | 已写 | 2026-12-22 pytest（`tests/test_mesh_server.py` 11 项）用真实 UDP 服务端验证：房间/鉴权/JOIN/HEARTBEAT/LOOKUP/PUNCH_NOTIFY/RELAY_OPEN/中继转发与令牌桶限速/HTTPS 回源（订阅监听挂载）/状态与防火墙端口；真实公网 NAT 环境与真实客户端未验证 |
 
 ## 客户端
 
@@ -50,6 +49,8 @@ pn prepare/apply/show/status 与 start/stop 由 norain-server 管理，已实测
 | 其他代理 / 加速器共存（`[compat]`、`norain compat`） | 分流（新增，ADR 0018） | 已写 | 检测与生成用例；2026-12-12 在本机（潮汐加速 / FlClashHelperService 在跑）跑通 `norain compat`；TUN 下进程匹配的真实命中待观察 |
 | Steam 国内直连（`routing.steam_direct`） | 分流（新增，ADR 0018） | 已写 | 生成的路由 + DNS 有用例并过真实 `sing-box check`；实际下载 / 社区打开未逐条实测 |
 | 服务器直连、SSH 不回环（`routing.server_direct`） | 分流（新增，ADR 0018） | 已写 | IP / 域名两种规则有用例；真实 SSH 是否不再经过隧道未实测 |
+| P2P 虚拟组网客户端（Mesh LAN；`[mesh]`、`norain mesh`；UDP+HTTPS 信令、打洞、中继兜底、缓存冷启动、非 TUN 转发器） | 新增（ADR 0020） | 已写 | pytest：协议/握手/缓存 27 项、客户端运行时（直连/中继升级/HTTPS 回源/缓存冷启动）3 项、TCP 转发器（51KB + 模拟 20% 丢包重传）1 项、守护进程与 CLI 集成（假 sing-box）1 项；真实跨公网 NAT 联机未验证 |
+| 组网 TUN 模式（A+）与代理共存（`[mesh] mode`、`wintun.dll`、`route_exclude_address`、物理网卡绑定、MSS 1240） | 新增（ADR 0020） | 已写 | pytest 6 项：MSS 改写与校验和、平台前提/模式选择（tun 报错、auto 降级 forward）、假 TUN 设备下两端 IPv4 收发与 MSS 改写、入站源/目的校验、物理网卡探测；**真实 Windows Wintun / Linux `/dev/net/tun` 未验证**（需要管理员 + wintun.dll，且会改动本机路由，按约定未在本机跑） |
 
 ## 0.2.6（2026-12-12）：加速器兼容、Steam 走国内、SSH 不回环
 

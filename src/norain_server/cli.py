@@ -33,7 +33,7 @@ from norain_core.state import RUNNING, STOPPED, get_desired, op_lock, read_json,
 from norain_core.supervisor import check_ports_free
 
 from . import cert as certmod
-from . import deploy, firewall, generate, runner, subscription, vpn
+from . import deploy, firewall, generate, mesh, runner, subscription, vpn
 from .model import load_config
 from .paths import Paths
 from .service import pick_backend
@@ -290,6 +290,39 @@ def cmd_vpn_show(args, paths: Paths) -> int:
     return EXIT_OK
 
 
+# ---- Mesh LAN（P2P 虚拟组网）---------------------------------------------------
+
+def cmd_mesh_status(args, paths: Paths) -> int:
+    """查看 mesh 的配置与守护进程写下的实时状态（房间、在线 peer、中继）。"""
+    cfg = load_config(paths.config)
+    configured = cfg.mesh
+    live = mesh.read_live_status(paths)
+    payload = {
+        "enabled": configured.enabled, "listen": configured.listen, "port": configured.port,
+        "virtual_subnet": configured.virtual_subnet,
+        "rooms": [{"id": room.id, "max_peers": room.max_peers, "relay": room.relay,
+                   "relay_kbps": room.relay_kbps} for room in configured.rooms],
+        "live": live}
+    lines: list[str] = []
+    if not configured.enabled:
+        lines.append("mesh 未启用（server.toml 里设置 [mesh] enabled = true，并用 [[mesh.rooms]] 配置房间）")
+    else:
+        lines.append(f"mesh：已配置 {len(configured.rooms)} 个房间，UDP 端口 {configured.port}（{configured.listen}），"
+                     f"虚拟网段 {configured.virtual_subnet}")
+        if live is None:
+            lines.append("  守护进程实时状态不可用（norain-server 没有运行？）")
+        else:
+            lines.append(f"  运行中：{'是' if live.get('listening') else '否'}；中继会话 {live.get('relay_sessions', 0)}；"
+                         f"累计中继字节 {live.get('relay_bytes_total', 0)}")
+            for room in live.get("rooms", []):
+                lines.append(f"  房间 {room['id']}（epoch {room['epoch']}）：{len(room['peers'])} 个在线 peer")
+                for peer in room["peers"]:
+                    endpoints = ", ".join(peer.get("endpoint") or []) or "-"
+                    lines.append(f"    {peer['node']}  {peer['vip']}  {endpoints}")
+    _out(args, payload, "\n".join(lines))
+    return EXIT_OK
+
+
 # ---- 生命周期 ----------------------------------------------------------------
 
 def cmd_start(args, paths: Paths) -> int:
@@ -504,12 +537,19 @@ def build_status(paths: Paths) -> dict:
                           if cfg.subscription.enabled else None),
             "urls": subscription.urls(cfg, token) if token else None}
         status["vpn"] = vpn.status(cfg)
+        status["mesh"] = {
+            "enabled": cfg.mesh.enabled, "listen": cfg.mesh.listen, "port": cfg.mesh.port,
+            "virtual_subnet": cfg.mesh.virtual_subnet,
+            "rooms": [{"id": room.id, "max_peers": room.max_peers, "relay": room.relay,
+                       "relay_kbps": room.relay_kbps} for room in cfg.mesh.rooms],
+            "live": mesh.read_live_status(paths)}
     except NorainError as e:
         business = e.business_code
         status["config"] = {"valid": False, "errors": [f.as_dict() for f in e.field_errors] or e.message}
         status["protocols"] = []
         status["subscription"] = None
         status["vpn"] = None
+        status["mesh"] = None
 
     if cfg is not None:
         tags, tags_unknown = None, False
@@ -639,6 +679,8 @@ def build_parser() -> argparse.ArgumentParser:
     add(vp, "down", cmd_vpn_down, "停止 VPN 服务并移除 NAT 规则")
     add(vp, "status", cmd_vpn_status, "查看各协议服务与地址池")
     add(vp, "show", cmd_vpn_show, "打印手机 / 电脑要填的 VPN 参数")
+    ms = sub.add_parser("mesh", help="P2P 虚拟组网（Mesh LAN）服务端").add_subparsers(dest="sub", required=True)
+    add(ms, "status", cmd_mesh_status, "查看房间、在线 peer 与中继会话")
 
     add(sub, "start", cmd_start, "启动")
     add(sub, "stop", cmd_stop, "停止（之后不会被自动拉起）")

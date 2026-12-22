@@ -15,7 +15,7 @@ pip install norain
 
 同一个包提供两个命令：`norain`（客户端）和 `norain-server`（服务端）。
 
-**当前版本为 0.2.8。** 必要档测试 277 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
+**当前版本为 0.2.9b1（beta）。** 必要档测试 327 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
 0.2.8 是**可选功能：系统 VPN**——服务端 `[vpn]` 段（默认关闭）让手机 / 电脑的系统 VPN 客户端
 直接连（L2TP/IPSec PSK、PPTP，用户名 + 密码），命令 `norain-server vpn prepare|apply|down|status|show`；
 不启用时对系统零改动。设计见 [docs/decisions/0019](docs/decisions/0019-vpn.md)。
@@ -59,6 +59,8 @@ norain once monitor                     # 一次性执行某个模块的某个�
 norain check                            # 逐步骤检查链路，指出第一个失败的步骤（--json 供脚本）
 norain compat                           # 检测本机其他代理 / 加速器的 TUN、端口、系统代理冲突
 norain status -t                        # -t：显示每个模块的运行情况和返回结果
+norain mesh status | peers | ping 10.66.0.1   # P2P 虚拟组网（Mesh LAN）：状态 / peer / 连通
+norain mesh share 54321                  # 非 TUN 模式：按需开本地转发并打印访客要填的地址
 norain uninstall
 ```
 
@@ -178,12 +180,59 @@ address = "10.91.0.0/24"
 - 会生成并接管 `/etc/ipsec.conf`、`/etc/ppp/chap-secrets` 等文件（首次覆盖前备份到
   `<state>/vpn-backup/`）；关闭后 `vpn down` 停服务并撤掉 NAT / 转发规则。
 
+## 可选：P2P 虚拟组网（Mesh LAN，0.2.9）
+
+用于《我的世界》局域网联机：复用现有 `norain-server` 做信令 / 协调 / 中继兜底，直连成功后走
+UDP 加密直连（X25519 + AES-256-GCM），服务器只留 60 秒级心跳。虚拟网段 `10.66.0.0/24` 只走
+组网，其余流量仍走代理。默认关闭；设计见
+[docs/reference/mesh-lan-design.md](docs/reference/mesh-lan-design.md)、
+[ADR 0020](docs/decisions/0020-mesh-lan.md)。
+
+服务端（`server.toml`；UDP 端口要放行；HTTPS 回源复用 `[subscription]` 的监听）：
+
+```toml
+[mesh]
+enabled = true
+port = 8445
+virtual_subnet = "10.66.0.0/24"
+[[mesh.rooms]]
+id = "<32 位十六进制房间 id>"                          # openssl rand -hex 16
+key_ref = "file:/etc/norain-server/secrets/mesh-mc"    # openssl rand -hex 32 > 该文件
+```
+
+客户端（`cfg.toml`）：
+
+```toml
+[mesh]
+enabled = true
+room = "<房间 id>"
+room_key_ref = "file:/path/to/mesh-room.key"   # 与服务端 key_ref 同一份内容
+virtual_ip = "10.66.0.1"                      # 房主写 .1；访客留空由服务器分配
+mode = "auto"                                 # 管理员 + wintun.dll → TUN；否则 forward
+```
+
+- **非 TUN（forward）模式**（不需要管理员）：访客运行 `norain mesh share <主机在 MC 里开放的端口>`，
+  在《我的世界》「多人游戏 → 直接连接」填它打印的 `127.0.0.1:<本地端口>`；主机照常
+  「对局域网开放」。TCP 转发走可靠流（窗口、超时重传、FIN/RST）。
+- **TUN 模式（A+）**（管理员；Linux root / Windows 管理员）：虚拟 IP 直接可用，访客填
+  `10.66.0.1:<端口>`。Windows 需要 `wintun.dll`（放到 `<state>/mesh/wintun.dll` 或设置
+  `NORAIN_WINTUN`）；mesh 的 TUN 只配 `10.66.0.0/24`，sing-box TUN 的
+  `route_exclude_address` 自动排除该网段，组网 UDP 自动绑定物理网卡，MTU 1280 + TCP SYN
+  MSS 改写为 1240。TUN 与代理并存，关代理时组网照常。
+- 常用命令：`norain mesh status` / `peers` / `ping <虚拟IP>` / `share <端口>` /
+  `cache [show|clear]` / `id` / `test`；服务端 `norain-server mesh status`。
+- 打洞失败自动切服务器中继（令牌桶限速，默认每对 2 Mbit/s）；直连恢复后自动升级回直连。
+- 冷启动读加密缓存（Windows DPAPI / Linux 0600 主密钥）先探测 peer，失败回源服务器。
+- 未做：MC UDP 广播自动发现（手动填地址）、IPv6 虚拟地址、Bedrock UDP 转发、TCP 中继。
+- 实测范围：协议/握手/缓存/服务端/转发器/守护进程集成/假 TUN 设备（pytest）；**真实跨公网
+  NAT 联机与真实 Windows Wintun / Linux TUN 设备尚未实测**。
+
 ## 文档
 
 - 交接说明和未验证项目：[HANDOFF.md](HANDOFF.md)
 - 实现状态清单：[docs/pending.md](docs/pending.md)
 - 订阅（Clash / mihomo）目标文档：[docs/reference/clash-subscription-goals.md](docs/reference/clash-subscription-goals.md)
-- P2P 虚拟组网（Mesh LAN）设计（提议）：[docs/reference/mesh-lan-design.md](docs/reference/mesh-lan-design.md)
+- P2P 虚拟组网（Mesh LAN）设计：[docs/reference/mesh-lan-design.md](docs/reference/mesh-lan-design.md)
 - 决策记录：[docs/decisions/](docs/decisions/README.md)
 - 配置示例：[examples/server.toml](examples/server.toml)、[examples/cfg.toml](examples/cfg.toml)
 - sing-box 锁定版本：[third_party/singbox.lock.toml](third_party/singbox.lock.toml)（1.14.4）

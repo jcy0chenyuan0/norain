@@ -13,7 +13,7 @@ from norain_core.state import read_json
 from norain_core.supervisor import Listener, Spec, Supervisor, check_ports_free, record_error
 
 from . import cert as certmod
-from . import generate, subscription, vpn
+from . import generate, mesh, subscription, vpn
 from .model import ServerConfig, load_config
 from .paths import Paths
 
@@ -102,6 +102,8 @@ def firewall_ports(cfg: ServerConfig) -> list[tuple[str, int, str]]:
     if cfg.subscription.enabled:
         out.append(("tcp", cfg.subscription.port, "subscription"))
     out += vpn.firewall_ports(cfg)                    # L2TP 500/4500/1701 + PPTP 1723
+    if cfg.mesh.enabled:
+        out.append(("udp", cfg.mesh.port, "mesh"))
     if cfg.tls.mode == "acme" and ("tcp", 80) not in [(a, b) for a, b, _ in out]:
         out.append(("tcp", 80, "acme"))
     return out
@@ -153,15 +155,26 @@ def run_foreground(paths: Paths) -> int:
     # 订阅服务和 sing-box 用同一份日志配置：彼此写同一个文件，RotatingFile 内部按路径共享锁
     sink = RotatingFile(p.log_file, max_bytes=cfg.logging.max_size_mb * 1024 * 1024,
                         keep=cfg.logging.retain_files)
+    mesh_service = None
+    if cfg.mesh.enabled:
+        mesh_service = mesh.MeshService(
+            cfg, p, logger=Logger("mesh", sink=sink, stderr=False, level=cfg.logging.level))
+        try:
+            mesh_service.start()          # 先绑 UDP 端口，失败就带着原因退出
+        except NorainError as e:
+            record_error(paths.last_error, e.business_code, e.message)
+            raise
     subscription_server = None
     if cfg.subscription.enabled:
         subscription_server = subscription.Server(
             p, cfg, logger=Logger("subscription", sink=sink, stderr=False,
-                                  level=cfg.logging.level))
+                                  level=cfg.logging.level), mesh=mesh_service)
         try:
             # 在拉起 sing-box 之前绑定：端口被占或证书有问题时，直接带着原因退出
             subscription_server.start()
         except NorainError as e:
+            if mesh_service is not None:
+                mesh_service.stop()
             record_error(paths.last_error, e.business_code, e.message)
             raise
     try:
@@ -195,6 +208,8 @@ def run_foreground(paths: Paths) -> int:
     finally:
         if subscription_server is not None:
             subscription_server.stop()
+        if mesh_service is not None:
+            mesh_service.stop()
         if cfg.vpn.enabled:
             try:
                 vpn.stop(cfg, p)

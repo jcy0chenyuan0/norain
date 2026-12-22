@@ -175,6 +175,8 @@ class Controller:
         self._last_status: dict | None = None
         self._state_written_at = 0.0
         self._next_rules_check = 0.0
+        self.mesh = None                 # MeshRuntime（cfg.mesh.enabled 时）；随内控制启停
+        self._mesh_error: str | None = None
         self.log: Logger = Logger("control", stderr=True)
 
     # ---- 构建 ----
@@ -245,8 +247,31 @@ class Controller:
                                                  if cfg.proxy.traffic_mode == "system-proxy" else None))
         self.maintainer = maintain.Maintainer(self, self._logger("maintain"))
         self.selector = Selector(cfg, paths, self._logger("control")) if cfg.proxy.protocol == "auto" else None
+        self.mesh = None
+        self._mesh_error = None
+        if cfg.mesh.enabled:
+            from .mesh import service as mesh_service
+            self.mesh = mesh_service.MeshRuntime(cfg, paths, logger=self._logger("mesh"))
         self.modules = {"routing": self.router, "proxy": self.proxy, "monitor": self.monitor,
                         "maintain": self.maintainer}
+
+    def _start_mesh(self) -> None:
+        if self.mesh is None:
+            return
+        try:
+            self.mesh.start()
+            self._mesh_error = None
+            self.log.info("control.mesh_started")
+        except NorainError as e:  # noqa: BLE001 mesh 起不来不能拖垮代理
+            self._mesh_error = e.message
+            self.log.error("control.mesh_failed", reason=e.message)
+
+    def _stop_mesh(self) -> None:
+        if self.mesh is not None:
+            try:
+                self.mesh.stop()
+            except Exception:  # noqa: BLE001
+                pass
 
     # ---- 审批 ----
 
@@ -453,6 +478,15 @@ class Controller:
                         "autostart_registered": self._autostart_registered, "last_result": self._boot_info}
         mods["control"] = {"state": self.phase, "last_result": list(self.decisions)[-5:]}
         mods["cli"] = {"state": "listening", "last_result": self.last_request}
+        if self.mesh is not None:
+            mesh_status = self.mesh.status()
+            mesh_status["enabled"] = True
+            if self._mesh_error:
+                mesh_status["state"] = "failed"
+                mesh_status["error"] = self._mesh_error
+            mods["mesh"] = mesh_status
+        else:
+            mods["mesh"] = {"state": "disabled", "enabled": False}
         return {
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "started_at": self.started_at,
             "pid": os.getpid(), "phase": self.phase, "traffic_mode": self.cfg.proxy.traffic_mode,
@@ -506,6 +540,23 @@ class Controller:
             return {"ok": ok, "message": why, "module": self.modules[name].status()}
         if op == "reload":
             return self._reconfigure()
+        if op == "mesh_share":
+            if self.mesh is None:
+                return {"ok": False, "message": "mesh 没有启用（cfg.toml 里 [mesh] enabled = true）"}
+            peer = req.get("peer") or self.mesh_default_host()
+            try:
+                port = self.mesh.share(peer, int(req.get("port")))
+            except Exception as e:  # noqa: BLE001
+                return {"ok": False, "message": f"{type(e).__name__}: {e}"}
+            return {"ok": True, "local_port": port, "peer": peer, "port": int(req.get("port")),
+                    "address": f"127.0.0.1:{port}"}
+        if op == "mesh_ping":
+            if self.mesh is None:
+                return {"ok": False, "message": "mesh 没有启用"}
+            info = self.mesh.ping(str(req.get("peer") or ""), float(req.get("timeout", 5.0)))
+            if info is None:
+                return {"ok": False, "message": "没有这个虚拟 IP 的 peer（还没发现或已离线）"}
+            return {"ok": info.get("state") == "connected", "peer": info}
         if op == "monitor":
             rnd = self.monitor.check_once(feed=False)
             return {"ok": True, "result": rnd.as_dict(), "text": report_text(rnd)}
@@ -591,10 +642,12 @@ class Controller:
                 # 先生成并运行 sing-box check。候选配置无效时保持旧模块完整运行，
                 # 不要先停掉代理再把错误留给 finally 处理。
                 generate.apply(new.cfg, new.secret, new.paths, new.binary.path)
+                self._stop_mesh()
                 for name in ("maintain", "monitor", "routing", "proxy"):
                     self.modules[name].stop()
                 self.prep, self.cfg, self.paths = new, new.cfg, new.paths
                 self._build_modules()
+                self._start_mesh()
                 for name in ("routing", "proxy"):
                     self.modules[name].start()
                 ready = self.proxy.wait_ready(30)
@@ -611,6 +664,12 @@ class Controller:
             pass
         return {"ok": ready, "message": "已按新配置重新加载" if ready else "已重新加载，但代理还没有就绪"}
 
+    def mesh_default_host(self) -> str:
+        """虚拟网段的 .1（默认房主）——`mesh share` 没指定 --peer 时用。"""
+        import ipaddress
+        network = ipaddress.IPv4Network(self.cfg.mesh.virtual_subnet)
+        return str(next(network.hosts()))
+
     # ---- 主流程 ----
 
     def _boot_sequence(self) -> None:
@@ -618,6 +677,7 @@ class Controller:
         cfg = self.cfg
         self.start_module("routing", "boot")
         self.start_module("proxy", "boot")
+        self._start_mesh()          # 组网与代理并行，不依赖代理是否健康
         code, reason = OK, ""
         if not self.proxy.wait_ready(max(30.0, cfg.supervisor.backoff_seconds * 4)):
             code, reason = maintain.PROXY_DOWN, "sing-box 没有在限定时间内就绪"
@@ -642,6 +702,7 @@ class Controller:
 
     def _shutdown(self) -> None:
         self.phase = BLOCKED if self.phase == BLOCKED else STOPPING
+        self._stop_mesh()
         for name in ("maintain", "monitor", "routing", "proxy"):
             mod = self.modules.get(name)
             if mod is not None:

@@ -596,6 +596,10 @@ def cmd_status(args, paths: Paths) -> int:
         print(f"链路检测：错误码 {st['monitor']['code']}（{st['monitor']['meaning']}）")
     else:
         print(f"链路检测：{st['link_check']}")
+    mesh = (st.get("modules") or {}).get("mesh")
+    if isinstance(mesh, dict) and mesh.get("enabled"):
+        for line in _mesh_lines(mesh):
+            print(line.replace("组网（Mesh LAN）：", "组网：", 1))
     print(f"sing-box 重启次数：{st['restarts']}")
     if st["business_code"]:
         print(f"业务码：{st['business_code']}")
@@ -844,6 +848,230 @@ def cmd_uninstall(args, paths: Paths) -> int:
     return EXIT_FAILURE if res["errors"] else EXIT_OK
 
 
+# ---- 组网（Mesh LAN）-----------------------------------------------------------
+
+def _mesh_state(paths: Paths) -> dict:
+    """优先用运行中的模块状态；没有运行就读配置判断启用与否。"""
+    st = build_status(paths)
+    mesh = (st.get("modules") or {}).get("mesh")
+    if isinstance(mesh, dict):
+        return mesh
+    try:
+        cfg = load_config(paths.config)
+    except NorainError:
+        return {"state": "disabled", "enabled": False}
+    return {"state": "stopped", "enabled": bool(cfg.mesh.enabled), "configured": True}
+
+
+def _mesh_lines(mesh: dict) -> list[str]:
+    lines: list[str] = []
+    if not mesh.get("enabled"):
+        lines.append("组网（Mesh LAN）：未启用（cfg.toml 里 [mesh] enabled = true）")
+        return lines
+    state = mesh.get("state")
+    if state == "failed":
+        lines.append(f"组网（Mesh LAN）：启动失败：{mesh.get('error')}")
+    elif state != "running":
+        lines.append(f"组网（Mesh LAN）：已启用，当前 {state}（代理没有运行？）")
+    else:
+        lines.append(f"组网（Mesh LAN）：运行中（{mesh.get('mode')}），自身虚拟 IP "
+                     f"{mesh.get('virtual_ip') or '-'}，房间 {str(mesh.get('room_id') or '')[:8]}，"
+                     f"信令 {mesh.get('signaling')}")
+        tun_info = mesh.get("tun") or {}
+        if tun_info:
+            if tun_info.get("active"):
+                lines.append(f"  TUN：{tun_info.get('name')}（MTU {tun_info.get('mtu')}，"
+                             f"只走 {mesh.get('virtual_ip') or ''}/24 所在虚拟网段）")
+            elif tun_info.get("error"):
+                lines.append(f"  TUN：未启用（{tun_info.get('error')}）")
+        for fwd in mesh.get("forwards") or []:
+            lines.append(f"  转发：{fwd['listen']}:{fwd['local_port']} → "
+                         f"{fwd['peer']}:{fwd['remote_port']}")
+        peers = mesh.get("peers") or []
+        if not peers:
+            lines.append("  peer：还没有（等对方加入同一房间）")
+        for item in peers:
+            text = (f"  peer：{item.get('virtual_ip') or '-'}  {item.get('node')}  "
+                    f"{item.get('state')}")
+            if item.get("path"):
+                text += f"/{item['path']}"
+            if item.get("rtt_ms") is not None:
+                text += f"  RTT {item['rtt_ms']}ms"
+            lines.append(text)
+    return lines
+
+
+def cmd_mesh_status(args, paths: Paths) -> int:
+    mesh = _mesh_state(paths)
+    _out(args, mesh, "\n".join(_mesh_lines(mesh)))
+    return EXIT_OK
+
+
+def cmd_mesh_peers(args, paths: Paths) -> int:
+    mesh = _mesh_state(paths)
+    peers = mesh.get("peers") or []
+    if args.json:
+        print(json.dumps(peers, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not mesh.get("enabled") or mesh.get("state") != "running":
+        print("\n".join(_mesh_lines(mesh)))
+        return EXIT_OK
+    if not peers:
+        print("还没有 peer")
+        return EXIT_OK
+    for item in peers:
+        text = f"{str(item.get('virtual_ip') or '-'):<12} {item.get('node')}  {item.get('state')}"
+        if item.get("path"):
+            text += f"/{item['path']}"
+        if item.get("rtt_ms") is not None:
+            text += f"  RTT {item['rtt_ms']}ms"
+        print(text)
+    return EXIT_OK
+
+
+def cmd_mesh_share(args, paths: Paths) -> int:
+    request = {"op": "mesh_share", "port": args.port}
+    if args.peer:
+        request["peer"] = args.peer
+    try:
+        resp = control.send(paths, request, timeout=30)
+    except NorainError as e:
+        return _fail(args, e)
+    if not resp.get("ok"):
+        print(resp.get("message") or "转发失败")
+        return EXIT_FAILURE
+    if args.json:
+        print(json.dumps(resp, ensure_ascii=False))
+        return EXIT_OK
+    print(f"访客在《我的世界》「多人游戏 → 直接连接」填：{resp['address']}")
+    print(f"（经组网转发到 {resp['peer']}:{resp['port']}；主机照常「对局域网开放」）")
+    return EXIT_OK
+
+
+def cmd_mesh_ping(args, paths: Paths) -> int:
+    try:
+        resp = control.send(paths, {"op": "mesh_ping", "peer": args.peer,
+                                    "timeout": args.timeout}, timeout=args.timeout + 15)
+    except NorainError as e:
+        return _fail(args, e)
+    if not resp.get("ok"):
+        if args.json:
+            print(json.dumps(resp, ensure_ascii=False, indent=2))
+        else:
+            print(resp.get("message") or "ping 失败")
+            peer = resp.get("peer")
+            if peer:
+                print(f"当前状态：{peer.get('virtual_ip')} {peer.get('state')}"
+                      + (f"/{peer.get('path')}" if peer.get("path") else ""))
+        return EXIT_FAILURE
+    peer = resp["peer"]
+    text = f"{peer['virtual_ip']}  {peer['node']}  {peer['path']}"
+    if peer.get("rtt_ms") is not None:
+        text += f"  RTT {peer['rtt_ms']}ms"
+    _out(args, resp, text)
+    return EXIT_OK
+
+
+def cmd_mesh_cache(args, paths: Paths) -> int:
+    from .mesh import cache as mesh_cache, identity as mesh_identity
+    mesh_dir = paths.state / "mesh"
+    store = mesh_cache.CacheStore(mesh_dir)
+    if args.action == "clear":
+        store.clear()
+        print(f"已清除 {mesh_dir / 'cache.bin'}（身份密钥保留）")
+        return EXIT_OK
+    if not store.path.exists():
+        print("没有缓存")
+        return EXIT_OK
+    try:
+        master = mesh_identity.load_or_create_master_key(mesh_dir)
+        raw = store.load(master)
+    except Exception as e:  # noqa: BLE001
+        print(f"缓存读不出：{type(e).__name__}: {e}")
+        return EXIT_FAILURE
+    if raw is None:
+        print("缓存不存在、已过期或无法解密（密钥换了 / 文件损坏）")
+        return EXIT_FAILURE
+    if args.json:
+        print(json.dumps(raw, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    print(f"缓存：房间 {raw.get('room_id')}，epoch {raw.get('room_epoch')}，"
+          f"server {raw.get('server')}，本地端口 {raw.get('local_port')}")
+    print(f"自身：{raw.get('self', {}).get('node_id')} / {raw.get('self', {}).get('virtual_ip')}")
+    for item in raw.get("peers", []):
+        print(f"  {item.get('virtual_ip')}  {item.get('node_id')}  "
+              f"{', '.join(item.get('endpoints') or []) or '-'}  last_ok={item.get('last_ok')}")
+    return EXIT_OK
+
+
+def cmd_mesh_id(args, paths: Paths) -> int:
+    from .mesh import identity as mesh_identity
+    mesh_dir = paths.state / "mesh"
+    if not (mesh_dir / mesh_identity.IDENTITY_FILE).exists():
+        print("还没有身份（mesh 第一次启动时生成）")
+        return EXIT_OK
+    try:
+        master = mesh_identity.load_or_create_master_key(mesh_dir)
+        ident = mesh_identity.load_or_create_identity(mesh_dir, master)
+    except Exception as e:  # noqa: BLE001
+        print(f"身份读不出：{type(e).__name__}: {e}")
+        return EXIT_FAILURE
+    import base64
+    _out(args, {"node_id": ident.node_id,
+                "public_key": base64.b64encode(ident.public_key).decode("ascii")},
+         f"节点 ID：{ident.node_id}")
+    return EXIT_OK
+
+
+def cmd_mesh_test(args, paths: Paths) -> int:
+    """只读诊断：配置、房间密钥、身份、缓存、运行状态。"""
+    from norain_core import mesh_crypto as mcr
+    from norain_core.secrets import resolve as resolve_secret
+    from .mesh import cache as mesh_cache, identity as mesh_identity
+    lines: list[str] = []
+    try:
+        cfg = load_config(paths.config)
+    except NorainError as e:
+        return _fail(args, e)
+    mesh = cfg.mesh
+    if not mesh.enabled:
+        print("组网未启用（cfg.toml 里 [mesh] enabled = true）")
+        return EXIT_OK
+    mesh_dir = paths.state / "mesh"
+    try:
+        material = resolve_secret(mesh.room_key_ref, field="mesh.room_key_ref").value
+        mcr.room_key(material.encode("utf-8"), mesh.room)
+        lines.append("房间密钥：可读")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"房间密钥：读不出（{e}）")
+    try:
+        if (mesh_dir / mesh_identity.IDENTITY_FILE).exists():
+            master = mesh_identity.load_or_create_master_key(mesh_dir)
+            ident = mesh_identity.load_or_create_identity(mesh_dir, master)
+            lines.append(f"身份：{ident.node_id}（已存在）")
+        else:
+            lines.append("身份：还没生成（第一次启动时生成）")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"身份：读不出（{type(e).__name__}: {e}）")
+    try:
+        if (mesh_dir / mesh_cache.CACHE_FILE).exists():
+            master = mesh_identity.load_or_create_master_key(mesh_dir)
+            raw = mesh_cache.CacheStore(mesh_dir).load(master)
+            if raw is None:
+                lines.append("缓存：存在但无法解密或已过期")
+            else:
+                lines.append(f"缓存：{len(raw.get('peers', []))} 个 peer，epoch "
+                             f"{raw.get('room_epoch')}，server {raw.get('server')}")
+        else:
+            lines.append("缓存：无")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"缓存：读不出（{type(e).__name__}: {e}）")
+    st = _mesh_state(paths)
+    lines.extend(_mesh_lines({"enabled": True, **st}))
+    _out(args, {"config": mesh.model_dump(mode="json"), "status": st}, "\n".join(lines))
+    return EXIT_OK
+
+
 # ---- 入口 ----------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -921,6 +1149,20 @@ def build_parser() -> argparse.ArgumentParser:
                     help="只显示这些步骤（前置步骤仍会运行）："
                          + "、".join(k for k, _, _ in checkup.STEPS))
     add(sub, "compat", cmd_compat, "检测本机其他代理 / 加速器的冲突（只读）")
+    ms = sub.add_parser("mesh", help="P2P 虚拟组网（Mesh LAN）")
+    msub = ms.add_subparsers(dest="sub", required=True)
+    add(msub, "status", cmd_mesh_status, "查看组网状态")
+    add(msub, "peers", cmd_mesh_peers, "查看 peer 与路径")
+    mg = add(msub, "share", cmd_mesh_share, "按需加本地转发（非 TUN 模式）并打印访客要填的地址")
+    mg.add_argument("port", type=int, help="主机在《我的世界》里开放的端口")
+    mg.add_argument("--peer", help="主机虚拟 IP；默认虚拟网段 .1")
+    mpg = add(msub, "ping", cmd_mesh_ping, "等待 / 查看某个虚拟 IP 的连通")
+    mpg.add_argument("peer", help="虚拟 IP，例如 10.66.0.1")
+    mpg.add_argument("--timeout", type=float, default=5.0)
+    mch = add(msub, "cache", cmd_mesh_cache, "查看 / 清除加密缓存")
+    mch.add_argument("action", nargs="?", default="show", choices=["show", "clear"])
+    add(msub, "id", cmd_mesh_id, "显示本机节点 ID")
+    add(msub, "test", cmd_mesh_test, "只读诊断：配置、密钥、身份、缓存、运行状态")
     rn = add(sub, "run", cmd_run, "前台运行内控制模块")
     rn.add_argument("--autostart", action="store_true", help="期望状态不是 running 时直接退出")
     lg = add(sub, "logs", cmd_logs, "查看日志")

@@ -76,3 +76,15 @@ HTTPS 回源通道**（v1 就要有）：复用现有 `[subscription]` 的 HTTPS
 
 - 2026-12-21，用户：TUN 路线 **A+**；实现顺序 **先非 TUN（F）后 TUN（A+）**，默认 `mode = "auto"`；
   信令 **UDP 同端口 + HTTPS 回源，两者都在 v1**。其余数值（中继限速、房间上限、wintun 分发）待定。
+
+## 实现记录（0.2.9）
+
+- 阶段 0–3 已实现：共享协议/密码学（`norain_core/mesh_*`）、客户端运行时与 CLI
+  （`norain/mesh/*`、`norain mesh …`）、服务端 mesh 子模块（`norain_server/mesh.py` + 订阅监听
+  上的 HTTPS 回源）、A+（独立 TUN 只承载 `10.66.0.0/24`、sing-box `route_exclude_address`、
+  物理网卡自动绑定、MTU 1280 + MSS 1240）。
+- 实现与设计的细节差异见设计文档第 15 节（HTTPS 路径带房间 id、observed_ip/candidates、
+  UDP 主动推 peer 列表、应答方 eph 确定性派生、缓存 `local_port`、中继令牌复用与关闭、TUN
+  设备实现细节）。
+- 验证：pytest 49 项（协议 27 / 服务端 11 / 客户端运行时 3 / 转发器 1 / 守护进程集成 1 /
+  TUN 6），全部通过；真实 Wintun / Linux TUN 设备、真实跨公网 NAT、真实 MC 客户端联机未验证。

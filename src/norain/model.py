@@ -225,6 +225,89 @@ class Logging(_Strict):
     retain_files: int = Field(5, ge=1, le=100)
 
 
+class MeshForward(_Strict):
+    """非 TUN（forward）模式的本地端口转发：127.0.0.1:local_port → 对端虚拟IP:port。"""
+    listen: str = "127.0.0.1"
+    local_port: int = Field(ge=1, le=65535)
+    peer: str = ""                    # 对端虚拟 IP（在 virtual_subnet 内）
+    port: int = Field(ge=1, le=65535)
+    proto: Literal["tcp", "udp"] = "tcp"
+
+
+class Mesh(_Strict):
+    """P2P 虚拟组网（Mesh LAN）——可选功能，默认关闭。设计见 docs/reference/mesh-lan-design.md。
+
+    虚拟网段 10.66.0.0/24 只走组网，其余流量仍走代理；mode=auto 时管理员用 TUN（A+），
+    否则用非 TUN 本地转发。信号：UDP 主通道 + https_fallback 回源（挂在服务端订阅监听上）。
+    """
+    enabled: bool = False
+    room: str = ""                    # 服务器 [[mesh.rooms]] 的 id（32 位十六进制）
+    room_key_ref: str = ""            # file:<路径> 或 env:<变量名>
+    server: str = ""                  # 留空 = proxy.server
+    port: int = Field(8445, ge=1, le=65535)
+    node_name: str = ""
+    virtual_subnet: str = "10.66.0.0/24"
+    virtual_ip: str = ""              # 留空由服务器分配；房主可写 10.66.0.1
+    mode: Literal["auto", "tun", "forward"] = "auto"
+    https_fallback: str = ""          # 例如 https://example.com:2222/<token>/mesh；留空只用 UDP
+    tun_name: str = "norain-mesh"
+    bind_interface: str = ""          # 可选：组网 UDP 绑定的物理网卡名（Windows 友好名 / Linux 接口名）或本机 IP
+    mtu: int = Field(1280, ge=576, le=1500)
+    mss_clamp: bool = True
+    relay: Literal["auto", "never", "always"] = "auto"
+    heartbeat_seconds: float = Field(60, ge=10, le=600)
+    keepalive_seconds: float = Field(20, ge=5, le=120)
+    cache_ttl_seconds: float = Field(86400, ge=60, le=7 * 86400)
+    endpoint_ttl_seconds: float = Field(600, ge=30, le=86400)
+    forwards: list[MeshForward] = Field(default_factory=list)
+
+    @field_validator("virtual_subnet")
+    @classmethod
+    def _subnet(cls, v: str) -> str:
+        try:
+            network = ipaddress.IPv4Network(v.strip(), strict=False)
+        except ValueError:
+            raise ValueError("必须是 IPv4 网段，例如 10.66.0.0/24") from None
+        if network.prefixlen != 24:
+            raise ValueError("虚拟网段必须是 /24（房主占 .1，客户端 .2-.254）")
+        return str(network)
+
+    @field_validator("virtual_ip")
+    @classmethod
+    def _virtual_ip(cls, v: str) -> str:
+        value = v.strip()
+        if value:
+            try:
+                ipaddress.IPv4Address(value)
+            except ValueError:
+                raise ValueError("必须是 IPv4 地址，例如 10.66.0.1") from None
+        return value
+
+    @field_validator("room")
+    @classmethod
+    def _room(cls, v: str) -> str:
+        text = v.strip().lower()
+        if text and (len(text) != 32 or any(ch not in "0123456789abcdef" for ch in text)):
+            raise ValueError("房间 id 必须是 32 位十六进制（由服务器 [[mesh.rooms]] 配置）")
+        return text
+
+    @field_validator("https_fallback")
+    @classmethod
+    def _fallback(cls, v: str) -> str:
+        value = v.strip()
+        if value and not value.startswith(("http://", "https://")):
+            raise ValueError("必须以 http:// 或 https:// 开头")
+        return value.rstrip("/")
+
+    @field_validator("forwards")
+    @classmethod
+    def _forwards(cls, v: list[MeshForward]) -> list[MeshForward]:
+        ports = [f.local_port for f in v]
+        if len(set(ports)) != len(ports):
+            raise ValueError("forward 的 local_port 不能重复")
+        return v
+
+
 class ClientConfig(_Strict):
     _config_warnings: list[str] = PrivateAttr(default_factory=list)
     schema_version: int = Field(SCHEMA_VERSION, alias="schema")
@@ -239,6 +322,7 @@ class ClientConfig(_Strict):
     maintain: Maintain = Maintain()
     supervisor: SupervisorCfg = SupervisorCfg()
     logging: Logging = Logging()
+    mesh: Mesh = Mesh()
 
     @property
     def protocols(self) -> tuple[str, ...]:
@@ -472,6 +556,51 @@ def _cross_checks(cfg: ClientConfig) -> list[FieldError]:
             ipaddress.ip_interface(a)
         except ValueError:
             errs.append(FieldError("tun.address", f"{a!r} 不是带前缀长度的地址，例如 172.19.0.1/30"))
+    mesh = cfg.mesh
+    if mesh.enabled:
+        if not mesh.room:
+            errs.append(FieldError("mesh.room", "启用 mesh 时房间 id 不能为空（服务器 [[mesh.rooms]] 的 id）"))
+        if not mesh.room_key_ref:
+            errs.append(FieldError("mesh.room_key_ref",
+                                   "启用 mesh 时必须设置房间密钥来源（file:<路径> 或 env:<变量名>）"))
+        subnet = ipaddress.IPv4Network(mesh.virtual_subnet)
+        for entry in cfg.tun.address:
+            try:
+                tun_net = ipaddress.ip_interface(entry).network
+            except ValueError:
+                continue
+            if tun_net.version == 4 and subnet.overlaps(tun_net):
+                errs.append(FieldError("mesh.virtual_subnet", f"与 tun.address（{entry}）网段重叠"))
+        if cfg.dns.fake_ip:
+            try:
+                fake = ipaddress.ip_network(cfg.dns.fake_ip_range.strip(), strict=False)
+            except ValueError:
+                fake = None
+            if fake is not None and fake.version == 4 and subnet.overlaps(fake):
+                errs.append(FieldError("mesh.virtual_subnet",
+                                       f"与 dns.fake_ip_range（{cfg.dns.fake_ip_range}）重叠"))
+        if mesh.virtual_ip:
+            vip = ipaddress.IPv4Address(mesh.virtual_ip)
+            if vip not in subnet or vip in (subnet.network_address, subnet.broadcast_address):
+                errs.append(FieldError("mesh.virtual_ip",
+                                       f"必须在 {subnet} 的主机地址范围内（.1-.254）"))
+        local_ports = {cfg.local.port, *range(cfg.local.probe_port, cfg.local.probe_port + 3)}
+        for index, forward in enumerate(mesh.forwards):
+            try:
+                peer_ip = ipaddress.IPv4Address(forward.peer)
+                if peer_ip not in subnet or peer_ip in (subnet.network_address,
+                                                         subnet.broadcast_address):
+                    raise ValueError
+            except ValueError:
+                errs.append(FieldError(f"mesh.forwards[{index}].peer",
+                                       f"必须是对端虚拟 IP（在 {subnet} 内）"))
+            try:
+                ipaddress.ip_address(forward.listen)
+            except ValueError:
+                errs.append(FieldError(f"mesh.forwards[{index}].listen", "必须是 IP 地址"))
+            if forward.local_port in local_ports:
+                errs.append(FieldError(f"mesh.forwards[{index}].local_port",
+                                       "不能与本地代理 / 探测端口重叠"))
     return errs
 
 
