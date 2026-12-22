@@ -29,6 +29,7 @@
 | [0015](0015-certificates.md) | 证书模式与 ACME | **已接受** | 1 |
 | [0016](0016-first-release-scope.md) | 首个可用版本范围 | **已接受** | 全部 |
 | [0017](0017-subscription.md) | 服务端提供 Clash / mihomo 订阅 | **已接受** | 服务端 |
+| [0019](0019-vpn.md) | 系统 VPN（PPTP / L2TP）服务端（可选功能） | **已接受** | 服务端 |
 | [0018](0018-coexistence.md) | 与其他代理 / 加速器共存、Steam 国内直连、SSH 不回环 | **已接受** | 客户端 |
 
 ## 模板

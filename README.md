@@ -15,7 +15,10 @@ pip install norain
 
 同一个包提供两个命令：`norain`（客户端）和 `norain-server`（服务端）。
 
-**当前版本为 0.2.7。** 必要档测试 257 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
+**当前版本为 0.2.8。** 必要档测试 277 项通过（3 项仅 POSIX 跳过，13 项 slow 用例需 `--full`）。
+0.2.8 是**可选功能：系统 VPN**——服务端 `[vpn]` 段（默认关闭）让手机 / 电脑的系统 VPN 客户端
+直接连（L2TP/IPSec PSK、PPTP，用户名 + 密码），命令 `norain-server vpn prepare|apply|down|status|show`；
+不启用时对系统零改动。设计见 [docs/decisions/0019](docs/decisions/0019-vpn.md)。
 0.2.7 把 `[compat] direct_processes` 的进程放行从「只在 tun」改成 tun / mixed / system-proxy
 三种接管方式都生效，加速器自己的连接不再被 norain 的系统代理或 TUN 卷进去。
 0.2.6 是 **共存版**：`[compat]` 检测并放行本机其他代理 / 加速器（`norain compat`），
@@ -142,6 +145,39 @@ tls = true            # acme 模式的证书由 sing-box 管，要填 certificat
 `norain-server sub --rotate` 换新的、旧 URL 立即失效。不想要订阅服务时用
 `norain-server export` 直接生成文件。
 
+## 可选：系统 VPN（PPTP / L2TP）
+
+默认关闭，不随 `norain-server install` 安装任何依赖；不启用时对系统零改动。打开后，手机 / 电脑用
+**系统自带的 VPN 客户端**直接连（不需要 Clash 或任何 App）。设计见
+[docs/decisions/0019](docs/decisions/0019-vpn.md)：
+
+```toml
+[vpn]
+enabled = true
+[vpn.l2tp]
+enabled = true
+address = "10.90.0.0/24"
+psk = "至少 8 个字符的预共享密钥"      # 与 psk_ref 二选一
+[vpn.pptp]
+enabled = true
+address = "10.91.0.0/24"
+# [[vpn.users]]                        # 不写就默认用户名 norain + 服务端 auth 密码
+# name = "myphone"
+# password_ref = "file:/etc/norain-server/secrets/vpn-myphone"
+```
+
+一次性准备依赖（Linux + systemd；apt 系）：`norain-server vpn prepare`——装
+`xl2tpd` / `libreswan` / `ppp`；`pptpd` 源里已经没有了，就从固定源码地址校验 SHA-256 后编译
+`pptpd` + `pptpctrl`。之后 `norain-server start` 会自动带上 VPN，也可以单独
+`norain-server vpn apply` / `down`；`norain-server vpn status` 看服务，`norain-server vpn show`
+打印客户端要填的每一项（服务器、类型、用户名、密码、预共享密钥）。
+
+- L2TP/IPSec PSK：UDP 500 / 4500 / 1701；用 libreswan（strongSwan 6 已移除 IKEv1）。
+- PPTP：TCP 1723 + **GRE（IP 协议 47）**——云安全组必须放行 GRE，很多云默认不放；iOS 不支持 PPTP。
+- 仅 Linux 服务端；Windows 服务端未实现。
+- 会生成并接管 `/etc/ipsec.conf`、`/etc/ppp/chap-secrets` 等文件（首次覆盖前备份到
+  `<state>/vpn-backup/`）；关闭后 `vpn down` 停服务并撤掉 NAT / 转发规则。
+
 ## 文档
 
 - 交接说明和未验证项目：[HANDOFF.md](HANDOFF.md)
@@ -159,3 +195,10 @@ tls = true            # acme 模式的证书由 sing-box 管，要填 certificat
 pip install -e ".[dev]"
 python3 -m pytest -q
 ```
+
+## 客户端默认不阻断
+
+掉代理时默认**不切断网络**（`[maintain] block_on_failure = false`）：弹提示框说明「未启用阻断模式、
+网络未切断、正在修复」，并自动尝试修复；修复最终失败会停止自动重连（期望状态置为 stopped，
+修好后 `norain start` 重新启动），网络保持直连。要恢复「掉代理即阻断、只留蓝名单」的老行为，
+在 `cfg.toml` 的 `[maintain]` 里设 `block_on_failure = true`（见 [ADR 0011](docs/decisions/0011-isolation.md)）。

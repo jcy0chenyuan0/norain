@@ -29,6 +29,7 @@ foreign_targets = ["https://example.org"]
 isolation_allowlist = ["10.9.9.9/32", "blue.example.test"]
 [maintain]
 grace_seconds = 0            # 抖动窗口单独测（test_grace_*），其余流程用例不等
+block_on_failure = true      # 本文件的用例测「阻断先行」；默认值是 false（见 test_defaults_*）
 """
 
 
@@ -649,3 +650,35 @@ def test_recovered_without_block_still_succeeds(maint):
     assert outcome == "recovered"
     assert not log.has("block.engaged")
     assert ctl.repairs == 1
+
+
+def test_defaults_block_on_failure_is_off(tmp_path):
+    """默认不阻断：掉代理时只弹提示并尝试修复，不切断网络。"""
+    cfg_file = tmp_path / "cfg.toml"
+    cfg_file.write_text(CFG.replace("block_on_failure = true", ""), encoding="utf-8")
+    cfg = model.load_config(cfg_file)
+    assert cfg.maintain.block_on_failure is False
+
+
+def test_non_block_failure_stops_without_blocking_and_popups(maint, monkeypatch):
+    """非阻断模式修不好：不切网络、不一直重连（期望状态置 stopped），提示框与阻断模式区分。"""
+    from norain_core.state import get_desired
+
+    m, ctl, paths, cfg, be, log = maint
+    cfg.maintain.block_on_failure = False
+    ctl._verify_codes = []                   # 一直修不好 → 最终 failed
+    pops = []
+    monkeypatch.setattr(maintain.osutil, "popup",
+                        lambda title, text: pops.append((title, text)) or True)
+
+    outcome = m.escalate(600, "链路失效")
+
+    assert outcome == "failed"
+    assert not log.has("block.engaged")      # 没有进阻断
+    assert be.calls == [] and be.applied == []   # 没有动防火墙 / 路由
+    assert ctl.shutdown == {"blocked": False, "code": 600}
+    assert get_desired(paths.desired) == "stopped"   # 保活方不再拉起 → 不一直重连
+    titles = [t for t, _ in pops]
+    assert any("未启用阻断模式" in t for t in titles)
+    assert any("没有切断网络" in text for _, text in pops)
+    assert not any("已进入阻断模式" in t or "阻断没有生效" in t for t in titles)

@@ -33,7 +33,7 @@ from norain_core.state import RUNNING, STOPPED, get_desired, op_lock, read_json,
 from norain_core.supervisor import check_ports_free
 
 from . import cert as certmod
-from . import deploy, firewall, generate, runner, subscription
+from . import deploy, firewall, generate, runner, subscription, vpn
 from .model import load_config
 from .paths import Paths
 from .service import pick_backend
@@ -213,6 +213,83 @@ def cmd_sub(args, paths: Paths) -> int:
     return EXIT_OK
 
 
+# ---- VPN（PPTP / L2TP） -------------------------------------------------------
+
+def cmd_vpn_prepare(args, paths: Paths) -> int:
+    """安装 VPN 依赖（apt：xl2tpd / libreswan / ppp；pptpd 缺失时从源码编译）。"""
+    try:
+        cfg = load_config(paths.config)
+    except NorainError:
+        cfg = None
+    res = vpn.prepare(cfg)
+    _out(args, res, "\n".join(f"· {step}" for step in res["steps"]) or "依赖已就绪")
+    return EXIT_OK
+
+
+def cmd_vpn_apply(args, paths: Paths) -> int:
+    cfg = load_config(paths.config)
+    if not cfg.vpn.enabled:
+        raise NorainError("VPN 没有启用：在 server.toml 里设置 [vpn] enabled = true",
+                          exit_code=EXIT_USAGE, module="vpn")
+    res = vpn.apply(cfg, paths)
+    lines = ["VPN 已应用"]
+    lines += [f"· 文件：{path}" for path in res.get("files", [])]
+    lines += [f"· 服务：{name} = {state}" for name, state in res.get("services", {}).items()]
+    if res.get("backups"):
+        lines.append(f"· 原文件已备份到 {paths.state / 'vpn-backup'}")
+    lines += [f"· {note}" for note in res.get("notes", [])]
+    _out(args, res, "\n".join(lines))
+    return EXIT_OK
+
+
+def cmd_vpn_down(args, paths: Paths) -> int:
+    cfg = load_config(paths.config)
+    res = vpn.stop(cfg, paths)
+    text = "VPN 已停止"
+    if res.get("stopped"):
+        text += "（停掉服务：" + "、".join(res["stopped"]) + "）"
+    text += f"；移除 NAT/转发规则 {res.get('nat_removed', 0)} 条。配置文件和已生成的系统配置文件保留。"
+    _out(args, res, text)
+    return EXIT_OK
+
+
+def cmd_vpn_status(args, paths: Paths) -> int:
+    cfg = load_config(paths.config)
+    st = vpn.status(cfg)
+    if not st.get("enabled"):
+        _out(args, {"vpn": st}, "VPN 未启用（server.toml 里设置 [vpn] enabled = true）")
+        return EXIT_OK
+    lines = ["VPN：已启用，用户：" + "、".join(st.get("users", []))]
+    for name, item in st.get("protocols", {}).items():
+        lines.append(f"  {name}: {item['service']}  地址池 {item['address']}  "
+                     f"客户端 {item['ip_range']}  端口 {'/'.join(item['ports'])}")
+    _out(args, {"vpn": st}, "\n".join(lines))
+    return EXIT_OK
+
+
+def cmd_vpn_show(args, paths: Paths) -> int:
+    """打印系统 VPN 客户端要填的每一项（服务器 / 类型 / 用户名 / 密码 / PSK）。"""
+    cfg = load_config(paths.config)
+    if not cfg.vpn.enabled:
+        raise NorainError("VPN 没有启用：在 server.toml 里设置 [vpn] enabled = true",
+                          exit_code=EXIT_USAGE, module="vpn")
+    entries = vpn.show(cfg, generate.resolve_secret(cfg).value)
+    if not entries:
+        _out(args, {"entries": entries}, "没有启用的 VPN 协议")
+        return EXIT_OK
+    lines: list[str] = []
+    for entry in entries:
+        lines.append(f"[{entry['type']}]")
+        lines.append(f"  服务器      {entry['server']}")
+        lines.append(f"  用户名      {entry['username']}")
+        lines.append(f"  密码        {entry['password']}")
+        if entry.get("psk"):
+            lines.append(f"  预共享密钥  {entry['psk']}")
+    lines.append("在系统「添加 VPN」里按上面填。PPTP 需要云安全组放行 TCP 1723 和 GRE（IP 协议 47）。")
+    _out(args, {"entries": entries}, "\n".join(lines))
+    return EXIT_OK
+
+
 # ---- 生命周期 ----------------------------------------------------------------
 
 def cmd_start(args, paths: Paths) -> int:
@@ -242,6 +319,12 @@ def cmd_stop(args, paths: Paths) -> int:
         set_desired(paths.desired, STOPPED, op_id=op_id)  # 先写期望状态，保证不会被拉起
         backend = pick_backend(paths)
         backend.stop()
+        try:
+            cfg = load_config(paths.config)
+        except NorainError:
+            cfg = None
+        if cfg is not None and cfg.vpn.enabled:
+            vpn.stop(cfg, paths)          # VPN 外部服务不归守护进程管，这里一并停掉
     _out(args, {"state": "stopped", "backend": backend.name, "op_id": op_id}, "已停止")
     return EXIT_OK
 
@@ -285,6 +368,7 @@ def _reload_child(paths: Paths, op_id: str, version: str) -> None:
 def cmd_reload(args, paths: Paths) -> int:
     """重新检查证书并加载新配置。只重启 sing-box 子进程，不重启系统服务，也不计入失败次数。"""
     op_id = new_op_id()
+    vpn_note: str | None = None
     with op_lock(paths.lock, op="reload", op_id=op_id):
         prep = runner.prepare(paths, apply=False)
         backend = pick_backend(prep.paths)
@@ -296,6 +380,15 @@ def cmd_reload(args, paths: Paths) -> int:
             check_ports_free([entry for entry in runner.listeners(prep.cfg) if entry[1:] not in used_ports])
         applied = generate.apply(prep.cfg, prep.secret, prep.paths, prep.binary.path)
         paths.recovery_file.unlink(missing_ok=True)
+        # VPN 配置跟着 reload 走：启用就重写配置并重启外部服务，关闭就停掉并清理 NAT。
+        # 失败只记 warning，不让 VPN 配错把代理的重载也一起拖失败。
+        if prep.cfg.vpn.enabled:
+            try:
+                vpn.apply(prep.cfg, prep.paths)
+            except NorainError as e:
+                vpn_note = f"VPN 没有生效：{e.message}（代理本身不受影响；先运行 norain-server vpn prepare）"
+        else:
+            vpn.stop(prep.cfg, prep.paths)
         if running:
             try:
                 deploy.sync_ownership(paths)
@@ -312,7 +405,7 @@ def cmd_reload(args, paths: Paths) -> int:
                     raise NorainError(f"重载失败，旧配置恢复也失败：{recovery}", exit_code=EXIT_EXTERNAL,
                                       module="daemon") from error
                 raise
-    warnings = prep.warnings
+    warnings = prep.warnings + ([vpn_note] if vpn_note else [])
     _out(args, {"reloaded": running, "config_version": applied.version,
                 "config_changed": applied.changed, "warnings": warnings, "op_id": op_id},
          ("已重载" if running else "服务没有运行，只更新了配置文件")
@@ -410,11 +503,13 @@ def build_status(paths: Paths) -> dict:
                                                        cfg.subscription.port)
                           if cfg.subscription.enabled else None),
             "urls": subscription.urls(cfg, token) if token else None}
+        status["vpn"] = vpn.status(cfg)
     except NorainError as e:
         business = e.business_code
         status["config"] = {"valid": False, "errors": [f.as_dict() for f in e.field_errors] or e.message}
         status["protocols"] = []
         status["subscription"] = None
+        status["vpn"] = None
 
     if cfg is not None:
         tags, tags_unknown = None, False
@@ -538,6 +633,12 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("-o", "--output", help="写到文件（权限 0600，内容含明文密码）")
     sb = add(sub, "sub", cmd_sub, "查看订阅 URL；--rotate 更换 token")
     sb.add_argument("--rotate", action="store_true", help="更换 token，旧 URL 立即失效")
+    vp = sub.add_parser("vpn", help="系统 VPN（PPTP / L2TP）服务端").add_subparsers(dest="sub", required=True)
+    add(vp, "prepare", cmd_vpn_prepare, "安装依赖：xl2tpd / libreswan / ppp；pptpd 缺失时源码编译")
+    add(vp, "apply", cmd_vpn_apply, "生成 VPN 配置、NAT、防火墙并启动服务")
+    add(vp, "down", cmd_vpn_down, "停止 VPN 服务并移除 NAT 规则")
+    add(vp, "status", cmd_vpn_status, "查看各协议服务与地址池")
+    add(vp, "show", cmd_vpn_show, "打印手机 / 电脑要填的 VPN 参数")
 
     add(sub, "start", cmd_start, "启动")
     add(sub, "stop", cmd_stop, "停止（之后不会被自动拉起）")

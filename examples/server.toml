@@ -58,6 +58,23 @@ private_key = "/etc/norain-server/tls/privkey.pem"
 # private_key = ""
 # public_url = ""          # 反代后的对外前缀，例如 https://sub.example.com
 
+# 可选：系统 VPN 客户端直接连（PPTP / L2TP，ADR 0019）。默认关闭；只支持 Linux 服务端。
+# 启用前先运行 norain-server vpn prepare 安装依赖（xl2tpd / libreswan / ppp；pptpd 缺失时源码编译）。
+# 不写 [[vpn.users]] 时默认用户名 norain + 服务端 auth 的密码；手机/电脑要填的参数用
+# `norain-server vpn show` 查看。L2TP 需要 UDP 500/4500/1701；PPTP 需要 TCP 1723 + GRE（协议 47）。
+# [vpn]
+# enabled = true
+# [vpn.l2tp]
+# enabled = true
+# address = "10.90.0.0/24"
+# psk = "至少 8 个字符的预共享密钥"        # 与 psk_ref 二选一
+# [vpn.pptp]
+# enabled = true
+# address = "10.91.0.0/24"
+# [[vpn.users]]
+# name = "myphone"
+# password_ref = "file:/etc/norain-server/secrets/vpn-myphone"
+
 [service]
 check_interval_seconds = 30   # 健康检查间隔
 restart_limit = 3             # sing-box 连续重启上限

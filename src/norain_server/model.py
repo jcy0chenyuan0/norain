@@ -100,6 +100,74 @@ class Auth(_Strict):
     password: str = ""
 
 
+def _vpn_pool(value: str) -> str:
+    """VPN 地址池：IPv4 网段，至少 /29（服务端占 1 个，其余给客户端）。"""
+    text = value.strip()
+    try:
+        network = ipaddress.IPv4Network(text, strict=False)
+    except ValueError:
+        raise ValueError("必须是 IPv4 网段，例如 10.90.0.0/24；IPv6 暂不支持") from None
+    if network.prefixlen > 29:
+        raise ValueError("地址池太小：至少要 /29（服务端 1 个地址 + 5 个客户端地址）")
+    return str(network)
+
+
+class VpnL2tp(_Strict):
+    """L2TP/IPsec PSK（xl2tpd + libreswan）。系统 VPN 客户端的「L2TP/IPSec PSK」走 IKEv1。"""
+    enabled: bool = True
+    address: str = "10.90.0.0/24"
+    psk: str = ""             # IPsec 预共享密钥；与 psk_ref 二选一
+    psk_ref: str = ""
+
+    @field_validator("address")
+    @classmethod
+    def _address(cls, v: str) -> str:
+        return _vpn_pool(v)
+
+    @field_validator("psk")
+    @classmethod
+    def _psk_long(cls, v: str) -> str:
+        if v and len(v) < 8:
+            raise ValueError("预共享密钥至少 8 个字符")
+        return v
+
+
+class VpnPptp(_Strict):
+    """PPTP（pptpd + pptpctrl）。需要云安全组放行 TCP 1723 和 GRE（IP 协议 47）。"""
+    enabled: bool = True
+    address: str = "10.91.0.0/24"
+
+    @field_validator("address")
+    @classmethod
+    def _address(cls, v: str) -> str:
+        return _vpn_pool(v)
+
+
+class VpnUser(_Strict):
+    name: str
+    password: str = ""        # 与 password_ref 二选一
+    password_ref: str = ""
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        text = v.strip()
+        if not text or len(text) > 32 or any(not (ch.isalnum() or ch in "._-@") for ch in text):
+            raise ValueError("用户名只能包含字母、数字和 . _ - @，长度 1～32")
+        return text
+
+
+class Vpn(_Strict):
+    """系统 VPN 客户端直接连的服务端（ADR 0019）。默认关闭；只支持 Linux 服务端。
+
+    不配 [[vpn.users]] 时默认用用户名 norain + 服务端 auth 的密码，方便单用户直接填手机。
+    """
+    enabled: bool = False
+    l2tp: VpnL2tp = VpnL2tp()
+    pptp: VpnPptp = VpnPptp()
+    users: list[VpnUser] = Field(default_factory=list)
+
+
 class Tls(_Strict):
     mode: Literal["acme", "manual", "self-signed"] = "manual"
     certificate: str = ""
@@ -151,6 +219,7 @@ class ServerConfig(_Strict):
     auth: Auth = Auth()
     tls: Tls = Tls()
     subscription: Subscription = Subscription()
+    vpn: Vpn = Vpn()
     routing: Routing = Routing()
     service: Service = Service()
     logging: Logging = Logging()
@@ -282,6 +351,29 @@ def _cross_checks(cfg: ServerConfig) -> list[FieldError]:
             if sub.port == 80:
                 errs.append(FieldError("subscription.port", "80 端口留给 ACME 的 HTTP-01 挑战"))
 
+    vpn = cfg.vpn
+    if vpn.enabled:
+        if not (vpn.l2tp.enabled or vpn.pptp.enabled):
+            errs.append(FieldError("vpn", "启用 vpn 时 l2tp 和 pptp 至少要启用一个"))
+        nets = []
+        if vpn.l2tp.enabled:
+            nets.append(("vpn.l2tp.address", ipaddress.IPv4Network(vpn.l2tp.address)))
+        if vpn.pptp.enabled:
+            nets.append(("vpn.pptp.address", ipaddress.IPv4Network(vpn.pptp.address)))
+        if len(nets) == 2 and nets[0][1].overlaps(nets[1][1]):
+            errs.append(FieldError("vpn.pptp.address", "与 vpn.l2tp.address 的网段重叠"))
+        if vpn.l2tp.enabled and bool(vpn.l2tp.psk) == bool(vpn.l2tp.psk_ref):
+            errs.append(FieldError("vpn.l2tp.psk",
+                                   "psk 和 psk_ref 必须且只能设置一个（IPsec 预共享密钥，至少 8 个字符）"))
+        seen: set[str] = set()
+        for index, user in enumerate(vpn.users):
+            if user.name in seen:
+                errs.append(FieldError(f"vpn.users[{index}].name", f"用户名重复：{user.name}"))
+            seen.add(user.name)
+            if bool(user.password) == bool(user.password_ref):
+                errs.append(FieldError(f"vpn.users[{index}].password",
+                                       "password 和 password_ref 必须且只能设置一个"))
+
     warp = cfg.routing.warp
     if warp is not None:
         host, _, port = warp.address.rpartition(":")
@@ -339,6 +431,17 @@ def load_config(path: Path, env=None) -> ServerConfig:
             check_private_file(path, field="auth.password")
         except NorainError as e:
             errors += [FieldError(fe.path, fe.message + "（配置里直接写了密码）") for fe in e.field_errors]
+    # VPN 的明文秘密也进脱敏器；配置文件里写了 VPN 明文秘密时同样要求 0600 / 0640
+    vpn_plain = cfg.vpn.l2tp.psk if (cfg.vpn.enabled and cfg.vpn.l2tp.enabled) else ""
+    vpn_passwords = [user.password for user in cfg.vpn.users if user.password]
+    for secret_text in ([vpn_plain] if vpn_plain else []) + vpn_passwords:
+        REDACTOR.register(secret_text)
+    if (vpn_plain or vpn_passwords) and not cfg.auth.password:
+        try:
+            check_private_file(path, field="vpn")
+        except NorainError as e:
+            errors += [FieldError(fe.path, fe.message + "（配置里直接写了 VPN 密钥）")
+                       for fe in e.field_errors]
     if errors:
         raise config_error(errors)
     return cfg

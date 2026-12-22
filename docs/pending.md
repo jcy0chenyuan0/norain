@@ -21,6 +21,9 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 | install / update / uninstall、systemd 注册、profile.d | 部署更新    | 已写  | 未验证                                            |
 | Windows：路径、计划任务自启、setx、netsh                      | 部署更新    | 已写  | 未验证；用户已确认保留（ADR 0001 修订）                       |
 | Clash / mihomo 订阅（`[subscription]`、`export`、`sub`）  | 新增（ADR 0017） | 已写 | 2026-12-05 用真实 mihomo v1.19.34 实测：配置检查通过、hy2 与 trojan 各真连一次、HTTPS 用 Let's Encrypt 证书从外网拉取 200；老 Clash Premium 未验证 |
+| 系统 VPN（PPTP / L2TP，可选；[vpn]、
+pn prepare/apply/down/status/show） | 新增（ADR 0019） | 已写 | L2TP/IPsec 实测通（abyssrain ↔ hy 两台服务器互拨，经隧道出口是服务器 IP）；PPTP 本机回环验证通过（MSCHAPv2 + MPPE 128 + IPCP 分配 10.91.0.2），公网端到端未验证（云安全组挡 TCP 1723 + GRE 协议 47）；真实手机客户端未验证；
+pn prepare/apply/show/status 与 start/stop 由 norain-server 管理，已实测 |
 
 ## 客户端
 
@@ -36,6 +39,7 @@ Linux 侧、真实 ACME、监控错误码、自维持互拉仍未验证。
 | `check` 逐步骤链路检测、`--json`                    | 诊断      | 已写  | 本机真实环境跑通（11 步全通过）；未在故障现场验证                               |
 | 模块掉线拉起、修复升级、看门狗互拉                           | 自维持     | 已写  | 未验证                                                      |
 | 阻断：防火墙、弹窗、手动解除、启动时自动解除                      | 阻断      | 已写  | 真实 Windows 防火墙实测通过：蓝名单内 200 / 名单外阻断 / 解除后还原              |
+| 阻断改为可选功能（lock_on_failure 默认 false）、非阻断提示框、修不好停止自动重连 | 阻断 / 自维持 | 已写 | 2026-12-21 pytest：默认值、非阻断不动防火墙、修不好置 stopped、提示文案与阻断模式区分；真机未验证 |
 | 修复四级、独立的卸载命令                                | 修复      | 已写  | 文件修复的安装一致性守卫已测（4 项）；四级修复本身仍未验证                            |
 | 开机自启动、正常 / 安全模式                             | 启动      | 已写  | 计划任务创建/查询/删除实测通过；install 的 setx/PATH/开机项未测               |
 | 审批、启动测试、自适应选协议（auto）                        | 内控制     | 已写  | 未验证                                                      |

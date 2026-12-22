@@ -281,6 +281,8 @@ def remove_launcher(directory: Path, name: str) -> bool:
 
 def popup(title: str, text: str) -> bool:
     """给用户一个不阻塞调用方的提醒窗口。没有图形界面时返回 False（调用方另行写日志）。"""
+    if system_changes_disabled():
+        return False       # 测试 / 只读模式下不弹真实窗口
     if IS_WINDOWS:
         # MessageBoxW 会阻塞到用户点击，所以放到独立进程里
         code = ("import ctypes,sys;"

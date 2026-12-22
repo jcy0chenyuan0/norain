@@ -42,7 +42,8 @@ from norain_core.daemonctl import alive as pid_alive
 from norain_core.daemonctl import runner_info
 from norain_core.errors import BIZ_BINARY_MISSING, BIZ_CONFIG, EXIT_OK, NorainError
 from norain_core.log import Logger, RotatingFile
-from norain_core.state import RUNNING, get_desired, lock_holder, read_json, write_json
+from norain_core.state import (RUNNING, STOPPED, get_desired, lock_holder, read_json, set_desired,
+                                write_json)
 
 from . import block, repair
 from .monitor import MEANING, OK
@@ -201,10 +202,15 @@ class Maintainer:
                     if blocked:
                         self._unblock_after_repair(ctl.paths)
                     else:
-                        self.log.warn("maintain.recovered_without_block", note="阻断没有生效，修复成功")
+                        note = ("阻断模式未启用（block_on_failure = false）"
+                                if not ctl.cfg.maintain.block_on_failure else "阻断没有生效")
+                        self.log.warn("maintain.recovered_without_block", note=note + "；修复成功")
                     return outcome
                 if blocked:
                     outcome = "blocked"
+                elif not ctl.cfg.maintain.block_on_failure:
+                    # 非阻断模式（默认）修不好：不切网络，但彻底停下，别让看门狗 / 自启动反复重连
+                    self._stop_without_block(ctl, code)
                 ctl.request_shutdown(blocked=outcome == "blocked", code=code)
         finally:
             result["outcome"] = outcome
@@ -214,10 +220,32 @@ class Maintainer:
             self.log.warn("maintain.fault_handled", code=code, outcome=outcome)
         return outcome
 
+    def _stop_without_block(self, ctl, code: int) -> None:
+        """非阻断模式修不好：写 stopped（保活方不再拉起），弹提示。不碰任何防火墙 / 路由。"""
+        from norain_core.log import new_op_id
+        set_desired(ctl.paths.desired, STOPPED, op_id=new_op_id())
+        shown = osutil.popup(
+            "Norain：代理无法恢复，已停止自动重连（未启用阻断模式）",
+            f"代理无法恢复（错误码 {code}）。\n\n"
+            "当前状态：未启用阻断模式，网络没有被切断，流量走直连；已停止自动重连，不会再反复尝试。\n"
+            "修好后运行 norain start 重新启动。")
+        self.log.error("maintain.stopped_without_block", code=code, popup_shown=shown)
+
     def _block_first(self, code: int, reason: str) -> bool:
-        """立刻进入阻断。返回是否已阻断；失败时明确告知用户流量可能直连，但修复仍然要做。"""
+        """立刻进入阻断（block_on_failure = true 时）。默认关闭时只弹提示框，不切断网络。"""
         ctl, cfg = self.ctl, self.ctl.cfg
         if not cfg.maintain.block_on_failure:
+            # 非阻断模式（默认）：不切网络，但要让用户知道代理挂了、正在修复。
+            # 文案必须和阻断模式的两种提示区分开：「已进入阻断模式」（block.engage 弹的）和
+            # 「阻断没有生效」（下面 except 分支弹的）都表示试图阻断；这里根本没尝试阻断。
+            meaning = MEANING.get(code, "代理进程无法维持")
+            shown = osutil.popup(
+                "Norain：代理失效（未启用阻断模式，网络未切断）",
+                f"代理无法正常工作：错误码 {code}，{meaning}。\n{reason}\n\n"
+                "当前状态：未启用阻断模式（block_on_failure = false），没有切断网络，流量可能直连。\n"
+                "正在尝试自动修复。想让掉代理时自动阻断，在 cfg.toml 的 [maintain] 里设 "
+                "block_on_failure = true。")
+            self.log.warn("maintain.block_disabled_popup", code=code, popup_shown=shown)
             return False
         try:
             block.engage(cfg, ctl.paths, code=code, reason=reason, log=self.log, repairing=True)

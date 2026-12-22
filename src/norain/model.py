@@ -208,7 +208,7 @@ class Maintain(_Strict):
     # 报出故障后先给链路一个恢复窗口：期间只重测，不阻断也不修复。hysteria2 走 UDP，
     # 十几秒的抖动很常见，直接升级成整机断网代价太大（2026-11-27 用户报告）。
     grace_seconds: float = Field(60, ge=0, le=600)
-    block_on_failure: bool = True
+    block_on_failure: bool = False                  # 掉代理时自动阻断网络：默认关，显式打开才生效
     watchdog: bool = True                          # 与看门狗进程互拉保活
 
 

@@ -13,7 +13,7 @@ from norain_core.state import read_json
 from norain_core.supervisor import Listener, Spec, Supervisor, check_ports_free, record_error
 
 from . import cert as certmod
-from . import generate, subscription
+from . import generate, subscription, vpn
 from .model import ServerConfig, load_config
 from .paths import Paths
 
@@ -101,6 +101,7 @@ def firewall_ports(cfg: ServerConfig) -> list[tuple[str, int, str]]:
         out.append(("tcp", cfg.protocols.trojan.port, "trojan"))
     if cfg.subscription.enabled:
         out.append(("tcp", cfg.subscription.port, "subscription"))
+    out += vpn.firewall_ports(cfg)                    # L2TP 500/4500/1701 + PPTP 1723
     if cfg.tls.mode == "acme" and ("tcp", 80) not in [(a, b) for a, b, _ in out]:
         out.append(("tcp", 80, "acme"))
     return out
@@ -170,6 +171,17 @@ def run_foreground(paths: Paths) -> int:
                 subscription_server.reconfigure()
             return runtime_listeners(p)
 
+        # VPN 由外部系统组件（xl2tpd / libreswan / pptpd）承担。失败只记日志、不拦 sing-box：
+        # 代理是主功能，VPN 配坏了不能把正在用的代理一起拖死。
+        if cfg.vpn.enabled:
+            try:
+                vpn.apply(cfg, p)
+                Logger("vpn", sink=sink, stderr=False, level=cfg.logging.level).info(
+                    "vpn.started", protocols=sorted(vpn.services(cfg)))
+            except NorainError as e:
+                Logger("vpn", sink=sink, stderr=False, level=cfg.logging.level).error(
+                    "vpn.failed", reason=e.message)
+
         return Supervisor(Spec(
             binary=binary, config_json=p.current_json, config_version=version,
             listeners=current_listeners, check_interval=cfg.service.check_interval_seconds,
@@ -183,3 +195,8 @@ def run_foreground(paths: Paths) -> int:
     finally:
         if subscription_server is not None:
             subscription_server.stop()
+        if cfg.vpn.enabled:
+            try:
+                vpn.stop(cfg, p)
+            except Exception:  # noqa: BLE001 退出路径不抛，避免盖住真正的原因
+                pass
