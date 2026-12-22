@@ -183,6 +183,7 @@ address = "10.91.0.0/24"
 - 交接说明和未验证项目：[HANDOFF.md](HANDOFF.md)
 - 实现状态清单：[docs/pending.md](docs/pending.md)
 - 订阅（Clash / mihomo）目标文档：[docs/reference/clash-subscription-goals.md](docs/reference/clash-subscription-goals.md)
+- P2P 虚拟组网（Mesh LAN）设计（提议）：[docs/reference/mesh-lan-design.md](docs/reference/mesh-lan-design.md)
 - 决策记录：[docs/decisions/](docs/decisions/README.md)
 - 配置示例：[examples/server.toml](examples/server.toml)、[examples/cfg.toml](examples/cfg.toml)
 - sing-box 锁定版本：[third_party/singbox.lock.toml](third_party/singbox.lock.toml)（1.14.4）
